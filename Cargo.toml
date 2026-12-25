@@ -1,0 +1,10 @@
+[workspace]
+resolver = "3"
+members = [
+    "binary/bdtools-cli",
+    "binary/bdtools-gui",
+    "library/bdinfo",
+    "library/bdtools"
+]
+
+[workspace.dependencies]
