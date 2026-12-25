@@ -1,6 +1,7 @@
 //! `bdtools`: the command-line front-end.
 
 mod cli;
+mod cmd;
 mod ordered;
 mod term;
 
@@ -38,6 +39,7 @@ fn main() -> ExitCode {
     // matches, `matches.subcommand_matches("<name>")`, for `ordered::occurrences`.
     match cli.command {
         Command::Completions { shell } => completions(shell),
+        Command::Info(args) => cmd::info::run(args),
     }
 }
 

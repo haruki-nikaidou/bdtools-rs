@@ -81,6 +81,7 @@ dependencies = [
 name = "bdtools-cli"
 version = "0.1.0"
 dependencies = [
+ "bdtools",
  "clap",
  "clap_complete",
  "crossterm",

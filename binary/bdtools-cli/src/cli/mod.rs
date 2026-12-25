@@ -1,5 +1,7 @@
 //! The command line as clap types.
 
+pub mod info;
+
 use clap::{Parser, Subcommand};
 use clap_complete::Shell;
 
@@ -37,6 +39,8 @@ pub enum Command {
         /// The shell to generate the script for
         shell: Shell,
     },
+    /// Print the elements of a Matroska file
+    Info(info::InfoArgs),
 }
 
 #[cfg(test)]
