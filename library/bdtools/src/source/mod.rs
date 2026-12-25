@@ -27,6 +27,7 @@ use crate::matroska::writer::Frame;
 use crate::mux::options::{InputSpec, has_extension, open_file};
 use crate::report::Reporter;
 
+pub(crate) use file::{packetized, probe_options};
 pub use matroska::MatroskaSource;
 
 /// A track that a source can deliver.
@@ -148,7 +149,7 @@ pub fn open(
     reporter: &mut dyn Reporter,
 ) -> Result<Box<dyn Source>, Error> {
     match detect(input)? {
-        InputKind::Bluray(path) => bluray::open(path, &input.file, purpose, ctx.langs, reporter),
+        InputKind::Bluray(path) => bluray::open(path, input, purpose, ctx, reporter),
         InputKind::Matroska => {
             let source = MatroskaSource::open(open_reader(input)?, purpose, ctx, reporter)?;
             match input.ffmpeg_only_flag() {

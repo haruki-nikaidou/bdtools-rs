@@ -385,7 +385,7 @@ pub(crate) fn to_ns(time: i64, time_base: (i32, i32)) -> i64 {
 }
 
 /// Turns a time in units of `from` seconds into units of `to` seconds, rounded to the nearest.
-fn rescale(time: i64, from: (i32, i32), to: (i32, i32)) -> i64 {
+pub(crate) fn rescale(time: i64, from: (i32, i32), to: (i32, i32)) -> i64 {
     let num = i128::from(from.0) * i128::from(to.1);
     let den = i128::from(from.1) * i128::from(to.0);
     if den <= 0 {

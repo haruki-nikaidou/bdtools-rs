@@ -3,7 +3,9 @@
 pub mod container;
 pub(crate) mod dovi;
 mod listing;
+mod m2ts;
 pub mod plan;
+mod reader;
 
 use std::path::{Path, PathBuf};
 
@@ -11,13 +13,14 @@ use bdinfo::disc::DiscStructure;
 use bdinfo::mpls::{self, Playlist, normalize_playlist_name};
 use bdinfo::scan::is_iso_path;
 
+use crate::context::Context;
 use crate::error::Error;
-use crate::lang::Tables;
-use crate::mux::options::FileOptions;
+use crate::mux::options::{FileOptions, InputSpec};
 use crate::report::Reporter;
-use crate::source::{ContainerInfo, OpenPurpose, Source, SourceFrame, SourceTrack};
+use crate::source::{ContainerInfo, OpenPurpose, Source, SourceFrame, SourceTrack, packetized};
 use crate::text::read_file;
 use plan::{PlaylistPlan, plan};
+use reader::PlaylistReader;
 
 /// A playlist that was chosen for reading.
 #[derive(Debug)]
@@ -34,11 +37,12 @@ pub struct SelectedPlaylist {
 /// taken, or for [`OpenPurpose::Identify`] the source lists all of them.
 pub(crate) fn open(
     path: &Path,
-    options: &FileOptions,
+    input: &InputSpec,
     purpose: OpenPurpose,
-    langs: &Tables,
+    ctx: &mut Context,
     reporter: &mut dyn Reporter,
 ) -> Result<Box<dyn Source>, Error> {
+    let options = &input.file;
     let selected = if is_disc(path) {
         let root = resolve(path)?;
         let disc = DiscStructure::open(&root)?;
@@ -49,7 +53,7 @@ pub(crate) fn open(
                 report_disc_errors(&disc, reporter);
                 return Ok(Box::new(Description {
                     container,
-                    listing: Some(table),
+                    listing: table,
                 }));
             }
             (None, OpenPurpose::Mux) => {
@@ -78,18 +82,10 @@ pub(crate) fn open(
         playlist,
         plan,
     } = &selected;
-    let container = container::container(disc, playlist, plan, options, langs, reporter);
-    report_disc_errors(disc, reporter);
-    // The reader for playlists replaces both arms: it knows the tracks and delivers their frames.
-    match purpose {
-        OpenPurpose::Mux => Err(Error::Unsupported(
-            "Blu-ray playlists need the FFmpeg reader".to_owned(),
-        )),
-        OpenPurpose::Identify => Ok(Box::new(Description {
-            container,
-            listing: None,
-        })),
-    }
+    let container = container::container(disc, playlist, plan, options, ctx.langs, reporter);
+    let reader = PlaylistReader::open(selected, container, options, reporter)?;
+    report_disc_errors(reader.disc(), reporter);
+    packetized(reader, input, ctx, reporter)
 }
 
 fn is_disc(path: &Path) -> bool {
@@ -126,11 +122,11 @@ fn report_disc_errors(disc: &DiscStructure, reporter: &mut dyn Reporter) {
     }
 }
 
-/// A source that only says what there is.
+/// A disc without a chosen playlist.
 struct Description {
     container: ContainerInfo,
     /// The playlists to choose from.
-    listing: Option<String>,
+    listing: String,
 }
 
 impl Source for Description {
@@ -160,6 +156,6 @@ impl Source for Description {
     }
 
     fn listing(&self) -> Option<&str> {
-        self.listing.as_deref()
+        Some(&self.listing)
     }
 }

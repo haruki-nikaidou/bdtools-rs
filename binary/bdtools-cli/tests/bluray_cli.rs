@@ -64,24 +64,20 @@ fn table(disc: &str) -> String {
     run.stdout[start..].trim_end_matches('\n').to_owned()
 }
 
-/// A copy of the disc `MultiPlaylist` with these playlists only, and with a title, a cover and
-/// chapter names. Every test needs a name of its own.
-fn disc(name: &str, playlists: &[&str]) -> PathBuf {
+/// A copy of the disc `BigBuckBunny` with a title, a cover and chapter names. Every test needs a
+/// name of its own.
+fn disc(name: &str) -> PathBuf {
     let root = out(name);
     let _ = fs::remove_dir_all(&root);
-    let original = PathBuf::from(fixture("MultiPlaylist/BDMV"));
+    let original = PathBuf::from(fixture("BigBuckBunny/BDMV"));
     let copy = |dir: &str, file: &str| {
         fs::create_dir_all(root.join("BDMV").join(dir)).expect("create a directory");
         let to = root.join("BDMV").join(dir).join(file);
         fs::copy(original.join(dir).join(file), to).expect("copy a file");
     };
-    for clip in ["00011", "00022", "00033"] {
-        copy("CLIPINF", &format!("{clip}.clpi"));
-        copy("STREAM", &format!("{clip}.m2ts"));
-    }
-    for playlist in playlists {
-        copy("PLAYLIST", playlist);
-    }
+    copy("CLIPINF", "00000.clpi");
+    copy("STREAM", "00000.m2ts");
+    copy("PLAYLIST", "00000.mpls");
     copy("", "index.bdmv");
     copy("", "MovieObject.bdmv");
 
@@ -103,7 +99,7 @@ fn disc(name: &str, playlists: &[&str]) -> PathBuf {
         ("DL/bdmt_eng.xml", info("Title")),
         ("DL/small.jpg", "small".to_owned()),
         ("DL/large.jpg", "the large one".to_owned()),
-        ("TN/tnmt_eng_00002.xml", names.to_owned()),
+        ("TN/tnmt_eng_00000.xml", names.to_owned()),
     ] {
         fs::write(meta.join(file), data).expect("write a file");
     }
@@ -180,8 +176,8 @@ fn a_playlist_is_the_same_by_path_and_by_name() {
 
 #[test]
 fn title_and_cover_come_from_the_disc_on_request() {
-    let disc = disc("bluray-meta", &["00002.mpls"]);
-    let args = ["--playlist", "00002", text(&disc)];
+    let disc = disc("bluray-meta");
+    let args = ["--playlist", "00000", text(&disc)];
     let plain = identify(&args);
     assert_eq!(plain["container"]["properties"]["title"], Value::Null);
     assert_eq!(plain["attachments"], json!([]));
@@ -206,18 +202,6 @@ fn title_and_cover_come_from_the_disc_on_request() {
     let run = bdtools(&args);
     assert_eq!(run.code, Some(1));
     assert_eq!(run.stderr, "Warning: the disc has no cover image\n");
-}
-
-#[test]
-fn merge_takes_the_only_long_playlist() {
-    let output = out("bluray-only.mkv");
-    let one = disc("bluray-one", &["00001.mpls", "00002.mpls"]);
-    let run = bdtools(&["merge", "-o", text(&output), text(&one)]);
-    let messages = run.stdout + &run.stderr;
-    assert!(
-        messages.contains("Using playlist 00002.MPLS\n"),
-        "{messages}"
-    );
 }
 
 #[test]

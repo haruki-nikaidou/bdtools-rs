@@ -5,8 +5,8 @@ use crate::av::stream_info::AvStreamInfo;
 use crate::error::Error;
 use crate::matroska::track::TrackKind;
 
-const DIALOG_STYLE: u8 = 0x81;
-const DIALOG_PRESENTATION: u8 = 0x82;
+pub(crate) const DIALOG_STYLE: u8 = 0x81;
+pub(crate) const DIALOG_PRESENTATION: u8 = 0x82;
 
 /// The CodecPrivate is the dialog style segment; a frame is a dialog presentation segment.
 pub(super) fn create(info: &AvStreamInfo) -> Result<Box<dyn Packetizer>, Error> {
@@ -53,7 +53,7 @@ fn look_for_style(data: &[u8], out: &mut Output) {
 }
 
 /// The types of the segments and the segments with their headers, a type and 2 length bytes.
-fn segments(mut data: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
+pub(crate) fn segments(mut data: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
     std::iter::from_fn(move || {
         let &[kind, high, low] = data.first_chunk()?;
         let len = 3 + usize::from(u16::from_be_bytes([high, low]));

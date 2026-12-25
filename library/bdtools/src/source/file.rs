@@ -10,7 +10,7 @@ use crate::av::io::{AvInput, PROBE_RANGE_PERCENTAGE};
 use crate::av::{self, PacketReader, ffi};
 use crate::context::Context;
 use crate::error::Error;
-use crate::mux::options::{InputSpec, TrackOptions};
+use crate::mux::options::{FileOptions, InputSpec, TrackOptions};
 use crate::packetizer::{PacketizerOptions, frame_rate_of};
 use crate::report::Reporter;
 use crate::text;
@@ -39,19 +39,35 @@ pub(super) fn open(
         };
         reader = Demuxer::open(input, Some(&format), &[], true)?;
     }
+    packetized(reader, input, ctx, reporter)
+}
+
+/// The source for packets of an input, with the options of its tracks.
+pub(crate) fn packetized(
+    reader: impl PacketReader + 'static,
+    input: &InputSpec,
+    ctx: &mut Context,
+    reporter: &mut dyn Reporter,
+) -> Result<Box<dyn Source>, Error> {
     ctx.app.add_libavformat(ffi::libavformat_version());
     let plan = |tid, _: &_| TrackPlan::Copy(packetizer_options(&input.track_options(tid)));
     let source = PacketizedSource::new(reader, &plan, None, ctx.langs, reporter)?;
     Ok(Box::new(source))
 }
 
+/// The options for [`Demuxer::open`] that tell how much is read to find the streams.
+pub(crate) fn probe_options(options: &FileOptions) -> Vec<(&'static str, String)> {
+    let percentage = options.probe_range_percentage;
+    percentage
+        .map(|percentage| (PROBE_RANGE_PERCENTAGE, percentage.to_string()))
+        .into_iter()
+        .collect()
+}
+
 /// Opens the files of an input with the demuxer that fits.
 pub(super) fn open_demuxer(input: &InputSpec) -> Result<Demuxer, Error> {
     av::register();
-    let mut options = Vec::new();
-    if let Some(percentage) = input.file.probe_range_percentage {
-        options.push((PROBE_RANGE_PERCENTAGE, percentage.to_string()));
-    }
+    let mut options = probe_options(&input.file);
     // Raw video has one track.
     if let Some(duration) = input.track_options(0).default_duration {
         let (num, den) = frame_rate_of(duration);

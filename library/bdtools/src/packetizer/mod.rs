@@ -27,7 +27,7 @@ mod pgs;
 #[cfg(test)]
 pub(crate) mod testing;
 mod text;
-mod textst;
+pub(crate) mod textst;
 mod vfw;
 mod vobsub;
 mod vvc;
