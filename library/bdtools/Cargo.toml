@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+bdinfo.workspace = true
 encoding_rs.workspace = true
 flate2.workspace = true
 getrandom.workspace = true

@@ -70,6 +70,7 @@ dependencies = [
 name = "bdtools"
 version = "0.1.0"
 dependencies = [
+ "bdinfo",
  "encoding_rs",
  "flate2",
  "getrandom",

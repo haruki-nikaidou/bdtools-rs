@@ -3,6 +3,7 @@
 pub mod cue;
 pub mod ffmetadata;
 pub mod generate;
+pub mod mpls;
 pub mod ops;
 pub mod potplayer;
 pub mod simple;
@@ -28,6 +29,10 @@ pub struct ChapterLoad {
     pub languages: LanguageRules,
     /// The names of chapters from a cue sheet, [`cue::DEFAULT_NAME_FORMAT`] when missing.
     pub cue_name_format: Option<String>,
+    /// The names of chapters from a playlist, [`generate::DEFAULT_NAME_TEMPLATE`] when missing.
+    pub name_template: Option<String>,
+    /// Keep a last chapter that begins right in front of the end of a playlist.
+    pub keep_last_chapter: bool,
 }
 
 /// The content of a chapter file.
@@ -80,20 +85,10 @@ impl Format {
 /// Reads a chapter file of any supported format.
 pub fn load(path: &Path, opts: &ChapterLoad, ctx: &mut Context) -> Result<Loaded, Error> {
     let bytes = text::read_file(path)?;
-    let text = text::decode(&bytes, opts.charset.as_deref())?;
-    let Some(format) = Format::detect(&text) else {
-        return Err(Error::Invalid("unknown chapter file format".to_owned()));
-    };
-    let mut loaded = match format {
-        Format::Simple => without_tags(from_flat(simple::read(&text)?)),
-        Format::Cue => {
-            let name_format = opts.cue_name_format.as_deref();
-            let name_format = name_format.unwrap_or(cue::DEFAULT_NAME_FORMAT);
-            cue::read(&text, name_format, &mut ctx.uids)?
-        }
-        Format::Ffmetadata => without_tags(from_flat(ffmetadata::read(&text)?)),
-        Format::PotPlayer => without_tags(from_flat(potplayer::read(&text)?)),
-        Format::Xml => without_tags(xml::read(&text, path)?),
+    let mut loaded = if bytes.starts_with(mpls::MAGIC) {
+        without_tags(from_flat(read_playlist(path, &bytes, opts)?))
+    } else {
+        read_text(path, &bytes, opts, &mut ctx.uids)?
     };
     let english = default_language();
     let language = opts.language.as_ref().unwrap_or(&english);
@@ -108,6 +103,45 @@ pub fn load(path: &Path, opts: &ChapterLoad, ctx: &mut Context) -> Result<Loaded
         tags::complete_tag(tag, opts.languages, ctx.langs)?;
     }
     Ok(loaded)
+}
+
+fn read_playlist(path: &Path, bytes: &[u8], opts: &ChapterLoad) -> Result<Vec<FlatChapter>, Error> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let playlist = bdinfo::mpls::parse(&name, bytes)?;
+    let mut points = Vec::new();
+    for start in mpls::chapter_times(&playlist, opts.keep_last_chapter) {
+        points.push(generate::ChapterPoint {
+            start,
+            ..Default::default()
+        });
+    }
+    let template = opts.name_template.as_deref();
+    let template = template.unwrap_or(generate::DEFAULT_NAME_TEMPLATE);
+    Ok(generate::generate(&points, template, 1))
+}
+
+fn read_text(
+    path: &Path,
+    bytes: &[u8],
+    opts: &ChapterLoad,
+    uids: &mut UidSource,
+) -> Result<Loaded, Error> {
+    let text = text::decode(bytes, opts.charset.as_deref())?;
+    let Some(format) = Format::detect(&text) else {
+        return Err(Error::Invalid("unknown chapter file format".to_owned()));
+    };
+    let flat = match format {
+        Format::Simple => simple::read(&text)?,
+        Format::Ffmetadata => ffmetadata::read(&text)?,
+        Format::PotPlayer => potplayer::read(&text)?,
+        Format::Xml => return Ok(without_tags(xml::read(&text, path)?)),
+        Format::Cue => {
+            let name_format = opts.cue_name_format.as_deref();
+            let name_format = name_format.unwrap_or(cue::DEFAULT_NAME_FORMAT);
+            return cue::read(&text, name_format, uids);
+        }
+    };
+    Ok(without_tags(from_flat(flat)))
 }
 
 fn without_tags(chapters: Element) -> Loaded {
@@ -147,7 +181,8 @@ fn display(name: &str) -> Element {
 }
 
 /// Checks a Chapters element and adds what a user may leave out: UIDs and languages. Names
-/// without a language get `default`.
+/// without a language get `default`. Editions without chapters, which Matroska does not allow, are
+/// removed.
 pub fn complete(
     chapters: &mut Element,
     default: &Language,
@@ -155,6 +190,9 @@ pub fn complete(
     uids: &mut UidSource,
     langs: &Tables,
 ) -> Result<(), Error> {
+    chapters.children_mut().retain(|edition| {
+        edition.id != ids::EDITION_ENTRY || edition.find(ids::CHAPTER_ATOM).is_some()
+    });
     for edition in chapters.children_mut() {
         if edition.id != ids::EDITION_ENTRY {
             continue;

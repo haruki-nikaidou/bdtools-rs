@@ -6,6 +6,9 @@ pub enum Error {
     /// The operating system or the underlying reader or writer failed.
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// A Blu-ray disc structure could not be read.
+    #[error(transparent)]
+    Disc(#[from] bdinfo::error::BdError),
     /// The bytes at `pos` are not valid EBML.
     #[error("invalid EBML data at byte {pos}: {msg}")]
     Ebml { pos: u64, msg: String },

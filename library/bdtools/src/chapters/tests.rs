@@ -63,6 +63,37 @@ fn every_format_is_detected() {
 }
 
 #[test]
+fn playlists_are_read_with_generated_names() {
+    let playlist =
+        include_bytes!("../../../bdinfo/tests/fixtures/MultiPlaylist/BDMV/PLAYLIST/00002.mpls");
+    let opts = ChapterLoad {
+        name_template: Some("<NUM:3> <START>".to_owned()),
+        ..ChapterLoad::default()
+    };
+    let loaded = load_bytes(playlist, &opts).unwrap();
+    let mut names = Vec::new();
+    for atom in editions(&loaded.chapters).flat_map(atoms) {
+        let display = displays(atom).next().unwrap();
+        names.push(display.text_of(ids::CHAP_STRING).unwrap());
+    }
+    assert_eq!(
+        names,
+        [
+            "001 00:00:00",
+            "002 00:00:10",
+            "003 00:00:20",
+            "004 00:10:20",
+            "005 00:20:20",
+            "006 00:25:20",
+        ]
+    );
+    assert!(matches!(
+        load_bytes(&playlist[..100], &opts),
+        Err(Error::Disc(_))
+    ));
+}
+
+#[test]
 fn missing_uids_are_generated_and_others_kept() {
     let content = "<ChapterUID>0</ChapterUID><ChapterTimeStart>00:00:00</ChapterTimeStart>\
                    <ChapterAtom><ChapterTimeStart>00:00:00</ChapterTimeStart></ChapterAtom>\
@@ -85,6 +116,12 @@ fn incomplete_chapters_are_rejected() {
     let time = "<ChapterTimeStart>00:00:00</ChapterTimeStart>";
     assert!(load_atom(&format!("{time}<ChapterDisplay/>"), &opts).is_err());
     assert!(load_atom(&format!("{time}<ChapterAtom/>"), &opts).is_err());
+}
+
+#[test]
+fn a_file_without_chapters_has_no_edition() {
+    let loaded = load_bytes(b";FFMETADATA1\ntitle=x\n", &ChapterLoad::default()).unwrap();
+    assert!(loaded.chapters.children().is_empty());
 }
 
 #[test]
