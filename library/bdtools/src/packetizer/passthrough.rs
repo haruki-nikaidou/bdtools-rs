@@ -1,5 +1,6 @@
 //! Codecs whose packets are stored as they are or nearly so.
 
+use super::core_audio::ReadFormat;
 use super::{AsIs, AvPacket, Codec, Output, Packetizer, PacketizerOptions, boxed, entry, invalid};
 use crate::av::stream_info::AvStreamInfo;
 use crate::ebml::Element;
@@ -28,26 +29,45 @@ pub(super) fn with_private(
     boxed(out, AsIs)
 }
 
-/// Audio whose frames have all that a decoder needs. `patch` changes each frame.
-pub(super) fn audio(
+/// Audio whose frames have all that a decoder needs.
+pub(super) fn audio(info: &AvStreamInfo, codec_id: &str) -> Result<Box<dyn Packetizer>, Error> {
+    boxed(Output::new(info, entry::audio(info, codec_id)), AsIs)
+}
+
+/// Audio that may be changed. `patch` changes each frame. `core_format` reads the header of the
+/// first frame when the stream describes more than the core that is kept.
+pub(super) fn changed_audio(
     info: &AvStreamInfo,
     codec_id: &str,
     patch: Option<fn(&mut [u8])>,
+    core_format: Option<ReadFormat>,
 ) -> Result<Box<dyn Packetizer>, Error> {
-    let out = Output::new(info, entry::audio(info, codec_id));
-    match patch {
-        Some(patch) => boxed(out, Patched { patch }),
-        None => boxed(out, AsIs),
-    }
+    let mut out = Output::new(info, entry::audio(info, codec_id));
+    out.ready = core_format.is_none();
+    boxed(out, ChangedAudio { patch, core_format })
 }
 
-struct Patched {
-    patch: fn(&mut [u8]),
+struct ChangedAudio {
+    patch: Option<fn(&mut [u8])>,
+    /// `None` when the format is known.
+    core_format: Option<ReadFormat>,
 }
 
-impl Codec for Patched {
+impl Codec for ChangedAudio {
     fn push(&mut self, mut packet: AvPacket, out: &mut Output) -> Result<(), Error> {
-        (self.patch)(&mut packet.data);
+        if let Some(patch) = self.patch {
+            patch(&mut packet.data);
+        }
+        if let Some(core_format) = self.core_format
+            && let Some(format) = core_format(&packet.data)
+        {
+            let rate = Element::float(ids::SAMPLING_FREQUENCY, format.sample_rate.into());
+            entry::set_in(&mut out.entry, ids::AUDIO, rate);
+            let channels = Element::uint(ids::CHANNELS, format.channels.into());
+            entry::set_in(&mut out.entry, ids::AUDIO, channels);
+            self.core_format = None;
+            out.ready = true;
+        }
         out.push(packet);
         Ok(())
     }
@@ -101,9 +121,10 @@ impl Codec for ProRes {
 
 #[cfg(test)]
 mod tests {
+    use super::super::core_audio::CoreFormat;
     use super::*;
     use crate::matroska::track;
-    use crate::packetizer::testing::{audio_info, packet, video_info};
+    use crate::packetizer::testing::{audio_info, packet, pop_all, video_info};
     use ffmpeg_next::codec::Id;
 
     #[test]
@@ -141,8 +162,31 @@ mod tests {
     #[test]
     fn frames_can_be_patched() {
         let info = audio_info(Id::AC3);
-        let mut packetizer = audio(&info, "A_AC3", Some(|data| data[0] += 1)).unwrap();
+        let patch: fn(&mut [u8]) = |data| data[0] += 1;
+        let mut packetizer = changed_audio(&info, "A_AC3", Some(patch), None).unwrap();
         packetizer.push(packet([1, 2], 0)).unwrap();
         assert_eq!(packetizer.pop().unwrap().1.data, [2, 2]);
+    }
+
+    #[test]
+    fn a_core_describes_itself() {
+        let mut info = audio_info(Id::DTS);
+        (info.channels, info.sample_rate) = (8, 96_000);
+        let core = |frame: &[u8]| {
+            let channels = *frame.first()?;
+            Some(CoreFormat {
+                sample_rate: 48_000,
+                channels,
+            })
+        };
+        let mut packetizer = changed_audio(&info, "A_DTS", None, Some(core)).unwrap();
+        packetizer.push(packet([], 0)).unwrap();
+        assert_eq!(packetizer.entry(), None);
+        packetizer.push(packet([6], 40)).unwrap();
+        packetizer.push(packet([2], 80)).unwrap();
+        let entry = packetizer.entry().unwrap();
+        assert_eq!(track::channels(&entry), Some(6));
+        assert_eq!(track::sampling_frequency(&entry), Some(48_000.0));
+        assert_eq!(pop_all(&mut *packetizer).len(), 3);
     }
 }

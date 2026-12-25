@@ -8,7 +8,7 @@ use crate::av::stream_info::AvStreamInfo;
 use crate::matroska::writer::Frame;
 
 /// A video stream of 320x240 pixels and 24000/1001 frames per second, without anything else.
-pub(super) fn video_info(codec: Id) -> AvStreamInfo {
+pub(crate) fn video_info(codec: Id) -> AvStreamInfo {
     AvStreamInfo {
         medium: media::Type::Video,
         width: 320,

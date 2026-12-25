@@ -10,6 +10,7 @@
 mod aac;
 mod acm;
 mod av1;
+mod core_audio;
 mod dialnorm;
 pub(crate) mod dovi;
 mod dvbsub;
@@ -24,7 +25,7 @@ mod order;
 mod passthrough;
 mod pgs;
 #[cfg(test)]
-mod testing;
+pub(crate) mod testing;
 mod text;
 mod textst;
 mod vfw;
@@ -418,19 +419,21 @@ pub fn bsf_chain(
 
 /// The frame rate as a fraction, from the duration the user gave or from the stream.
 fn nominal_frame_rate(info: &AvStreamInfo, opts: &PacketizerOptions) -> Option<(u64, u64)> {
+    let duration = opts.default_duration.filter(|&duration| duration > 0);
+    duration.map(frame_rate_of).or(entry::frame_rate(info))
+}
+
+/// The frame rate as a fraction for a duration in nanoseconds, which is not 0. The duration may be
+/// rounded, so this looks for the usual rate behind it: a whole number or a multiple of 1000/1001.
+pub(crate) fn frame_rate_of(duration: u64) -> (u64, u64) {
     const SECOND: u64 = 1_000_000_000;
-    let Some(duration) = opts.default_duration.filter(|&duration| duration > 0) else {
-        return entry::frame_rate(info);
-    };
-    // A duration in nanoseconds is rounded: look for the usual rate behind it, a whole number or
-    // a multiple of 1000/1001.
     let usual = [(1, 1), (1000, 1001)].into_iter().find_map(|(scale, den)| {
         let second = SECOND * den;
         let rate = entry::rounded_ratio(second, duration.checked_mul(scale)?);
         let same = rate > 0 && entry::rounded_ratio(second, rate * scale) == duration;
         same.then_some((rate * scale, den))
     });
-    usual.or(Some((SECOND, duration)))
+    usual.unwrap_or((SECOND, duration))
 }
 
 /// Makes the packetizer for a stream. [`Error::Unsupported`] when the codec cannot be stored in
@@ -462,15 +465,29 @@ pub fn create(info: &AvStreamInfo, opts: &PacketizerOptions) -> Result<Box<dyn P
         }
         Id::PRORES => passthrough::prores(info, opts),
 
-        Id::AC3 => passthrough::audio(info, "A_AC3", dialnorm(opts, dialnorm::remove_ac3)),
-        Id::EAC3 => passthrough::audio(info, "A_EAC3", dialnorm(opts, dialnorm::remove_ac3)),
-        Id::DTS => passthrough::audio(info, "A_DTS", dialnorm(opts, dialnorm::remove_dts)),
-        Id::TRUEHD => passthrough::audio(info, "A_TRUEHD", dialnorm(opts, dialnorm::remove_truehd)),
-        Id::MLP => passthrough::audio(info, "A_MLP", None),
-        Id::MP1 => passthrough::audio(info, "A_MPEG/L1", None),
-        Id::MP2 => passthrough::audio(info, "A_MPEG/L2", None),
-        Id::MP3 => passthrough::audio(info, "A_MPEG/L3", None),
-        Id::TTA => passthrough::audio(info, "A_TTA1", None),
+        Id::AC3 => {
+            let patch = dialnorm(opts, dialnorm::remove_ac3);
+            passthrough::changed_audio(info, "A_AC3", patch, None)
+        }
+        Id::EAC3 => {
+            let patch = dialnorm(opts, dialnorm::remove_ac3);
+            let core = opts.reduce_to_core.then_some(core_audio::eac3 as _);
+            passthrough::changed_audio(info, "A_EAC3", patch, core)
+        }
+        Id::DTS => {
+            let patch = dialnorm(opts, dialnorm::remove_dts);
+            let core = opts.reduce_to_core.then_some(core_audio::dts as _);
+            passthrough::changed_audio(info, "A_DTS", patch, core)
+        }
+        Id::TRUEHD => {
+            let patch = dialnorm(opts, dialnorm::remove_truehd);
+            passthrough::changed_audio(info, "A_TRUEHD", patch, None)
+        }
+        Id::MLP => passthrough::audio(info, "A_MLP"),
+        Id::MP1 => passthrough::audio(info, "A_MPEG/L1"),
+        Id::MP2 => passthrough::audio(info, "A_MPEG/L2"),
+        Id::MP3 => passthrough::audio(info, "A_MPEG/L3"),
+        Id::TTA => passthrough::audio(info, "A_TTA1"),
         Id::PCM_U8 => passthrough::pcm(info, "A_PCM/INT/LIT", 8),
         Id::PCM_S16LE => passthrough::pcm(info, "A_PCM/INT/LIT", 16),
         Id::PCM_S24LE => passthrough::pcm(info, "A_PCM/INT/LIT", 24),
