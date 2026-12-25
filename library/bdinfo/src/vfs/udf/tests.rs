@@ -164,6 +164,15 @@ fn an_image_can_be_opened_from_a_file() {
 }
 
 #[test]
+fn the_label_can_be_read_alone() {
+    // The root directory is unreadable, which only matters for the files.
+    let image = FaultyIso::boxed(physical_iso(), sector(262));
+    assert_eq!(read_label(&*image).unwrap(), "VOLPHYS");
+    let empty = FaultyIso::boxed(vec![0; 300 * SECTOR], 0..0);
+    assert!(read_label(&*empty).is_err());
+}
+
+#[test]
 fn an_image_without_a_volume_is_rejected() {
     assert_io_error(vec![0; 16]);
     assert_no_structure(vec![0; 258 * SECTOR]);

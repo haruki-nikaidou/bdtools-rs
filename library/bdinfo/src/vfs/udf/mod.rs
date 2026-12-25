@@ -81,6 +81,13 @@ impl IsoFs {
     }
 }
 
+/// Reads the label of a volume without reading its directories.
+#[cfg(any(windows, test))]
+pub(super) fn read_label(factory: &dyn IsoReader) -> Result<String, BdError> {
+    let mut image = factory.open()?;
+    Ok(Volume::open(&mut *image, Limits::DEFAULT)?.label)
+}
+
 impl DiscFs for IsoFs {
     fn volume_label(&self) -> String {
         self.label.clone()
