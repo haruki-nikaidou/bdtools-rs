@@ -4,8 +4,12 @@
 use std::fs::File;
 use std::io::{self, IsTerminal as _, Write as _};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use bdtools::report::Reporter;
+
+/// How often the progress line is drawn again when only the speed changes.
+const SPEED_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Where the lines go.
 enum Target {
@@ -24,7 +28,31 @@ pub struct ConsoleReporter {
     quiet: bool,
     warnings: usize,
     percent: Option<u64>,
+    speed: Speed,
+    /// When the progress line was drawn last.
+    drawn: Option<Instant>,
+    /// The number of characters in the progress line on the terminal.
+    width: usize,
     line_open: bool,
+}
+
+/// Measures how fast pictures are encoded.
+#[derive(Default)]
+struct Speed {
+    /// When the first pictures were done, and how many.
+    start: Option<(Instant, u64)>,
+    /// Pictures per second.
+    fps: Option<f64>,
+}
+
+impl Speed {
+    fn update(&mut self, count: u64, now: Instant) {
+        let &mut (start, first) = self.start.get_or_insert((now, count));
+        let seconds = now.duration_since(start).as_secs_f64();
+        if count > first && seconds > 0.0 {
+            self.fps = Some((count - first) as f64 / seconds);
+        }
+    }
 }
 
 impl ConsoleReporter {
@@ -42,6 +70,9 @@ impl ConsoleReporter {
             quiet,
             warnings: 0,
             percent: None,
+            speed: Speed::default(),
+            drawn: None,
+            width: 0,
             line_open: false,
         })
     }
@@ -60,6 +91,7 @@ impl ConsoleReporter {
     pub fn finish(&mut self) {
         if self.line_open {
             self.line_open = false;
+            self.width = 0;
             let mut out = io::stdout();
             // The line is cosmetic; a closed stdout is not an error here.
             let _ = writeln!(out);
@@ -106,17 +138,26 @@ impl Reporter for ConsoleReporter {
     }
 
     fn progress(&mut self, done: u64, total: u64) {
+        if self.quiet {
+            return;
+        }
         let now = percent(done, total);
-        if self.quiet || self.percent == Some(now) {
+        let tty = matches!(self.target, Target::Console { tty: true });
+        let is_old = |drawn: Instant| drawn.elapsed() >= SPEED_INTERVAL;
+        let has_new_speed = tty && self.speed.fps.is_some() && self.drawn.is_none_or(is_old);
+        if self.percent == Some(now) && !has_new_speed {
             return;
         }
         self.percent = Some(now);
-        let line = progress_line(now);
+        self.drawn = Some(Instant::now());
+        let line = progress_line(now, self.speed.fps);
         match &mut self.target {
             Target::Console { tty: true } => {
                 let mut out = io::stdout();
-                let _ = write!(out, "\r{line}");
+                // Spaces cover the rest of a longer line.
+                let _ = write!(out, "\r{line:<width$}", width = self.width);
                 let _ = out.flush();
+                self.width = line.len();
                 self.line_open = true;
             }
             Target::Console { tty: false } => {
@@ -126,6 +167,10 @@ impl Reporter for ConsoleReporter {
                 let _ = writeln!(file, "{line}");
             }
         }
+    }
+
+    fn encoded_frames(&mut self, count: u64) {
+        self.speed.update(count, Instant::now());
     }
 }
 
@@ -139,13 +184,16 @@ fn percent(done: u64, total: u64) -> u64 {
     u64::try_from(ratio.min(100)).unwrap_or(100)
 }
 
-fn progress_line(percent: u64) -> String {
-    format!("Progress: {percent}%")
+fn progress_line(percent: u64, fps: Option<f64>) -> String {
+    match fps {
+        Some(fps) => format!("Progress: {percent}% ({fps:.1} fps)"),
+        None => format!("Progress: {percent}%"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ConsoleReporter, percent, progress_line};
+    use super::{ConsoleReporter, Duration, Instant, Speed, percent, progress_line};
     use bdtools::report::Reporter as _;
 
     #[test]
@@ -163,8 +211,21 @@ mod tests {
 
     #[test]
     fn progress_line_names_the_percentage() {
-        assert_eq!(progress_line(0), "Progress: 0%");
-        assert_eq!(progress_line(100), "Progress: 100%");
+        assert_eq!(progress_line(0, None), "Progress: 0%");
+        assert_eq!(progress_line(100, None), "Progress: 100%");
+        assert_eq!(progress_line(7, Some(23.96)), "Progress: 7% (24.0 fps)");
+    }
+
+    #[test]
+    fn the_speed_counts_from_the_first_pictures() {
+        let start = Instant::now();
+        let mut speed = Speed::default();
+        speed.update(10, start);
+        assert_eq!(speed.fps, None);
+        speed.update(10, start + Duration::from_secs(1));
+        assert_eq!(speed.fps, None);
+        speed.update(110, start + Duration::from_secs(4));
+        assert_eq!(speed.fps, Some(25.0));
     }
 
     #[test]

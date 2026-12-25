@@ -312,7 +312,23 @@ pub struct TrackFlag {
     help: &'static str,
 }
 
-const fn flag(name: &'static str, value: &'static str, help: &'static str) -> TrackFlag {
+impl TrackFlag {
+    pub fn arg(&self, heading: &'static str) -> Arg {
+        let arg = Arg::new(self.name)
+            .long(self.name)
+            .value_name(self.value)
+            .help(self.help)
+            .help_heading(heading)
+            .action(ArgAction::Append)
+            .allow_hyphen_values(true);
+        match self.short {
+            Some(short) => arg.short(short),
+            None => arg,
+        }
+    }
+}
+
+pub const fn flag(name: &'static str, value: &'static str, help: &'static str) -> TrackFlag {
     TrackFlag {
         name,
         short: None,
@@ -388,19 +404,7 @@ pub struct TrackArgs;
 
 impl Args for TrackArgs {
     fn augment_args(command: Command) -> Command {
-        command.args(TRACK_FLAGS.iter().map(|flag| {
-            let arg = Arg::new(flag.name)
-                .long(flag.name)
-                .value_name(flag.value)
-                .help(flag.help)
-                .help_heading(TRACK)
-                .action(ArgAction::Append)
-                .allow_hyphen_values(true);
-            match flag.short {
-                Some(short) => arg.short(short),
-                None => arg,
-            }
-        }))
+        command.args(TRACK_FLAGS.iter().map(|flag| flag.arg(TRACK)))
     }
 
     fn augment_args_for_update(command: Command) -> Command {

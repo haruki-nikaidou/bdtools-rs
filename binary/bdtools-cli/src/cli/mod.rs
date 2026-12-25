@@ -1,6 +1,7 @@
 //! The command line as clap types.
 
 pub mod bdinfo;
+pub mod encode;
 pub mod extract;
 pub mod identify;
 pub mod info;
@@ -40,6 +41,8 @@ pub enum Command {
         /// The shell to generate the script for
         shell: Shell,
     },
+    /// Like merge, but encode some of the tracks with FFmpeg
+    Encode(Box<encode::EncodeArgs>),
     /// Extract parts of a Matroska file into other files
     Extract(extract::ExtractArgs),
     /// Describe the tracks and other contents of a file

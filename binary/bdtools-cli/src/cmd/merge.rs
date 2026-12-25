@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 
 use bdtools::attachment::AttachmentSpec;
+use bdtools::av;
 use bdtools::chapters::generate::GenerateMode;
 use bdtools::context::{AppInfo, Context};
 use bdtools::error::Error;
@@ -59,12 +60,19 @@ const ATTACHMENT_OPTIONS: [&str; 5] = [
 
 /// `matches` are those of the subcommand.
 pub fn run(matches: &ArgMatches) -> ExitCode {
+    run_with(matches, &TRACK_FLAGS.map(|flag| flag.name), None)
+}
+
+/// Runs a subcommand with the arguments of `merge`. `track_flags` are its options for tracks, and
+/// `threads` is the number of threads for encoding.
+pub fn run_with(matches: &ArgMatches, track_flags: &[&str], threads: Option<u32>) -> ExitCode {
     let langs = Tables::builtin();
-    let job = match job(matches, &langs) {
+    let job = match job(matches, track_flags, threads, &langs) {
         Ok(job) => job,
         Err(message) => return fail(&message),
     };
     let global = &job.global;
+    av::init(global.verbose);
     let redirect = global.redirect_output.as_deref();
     let mut reporter = match ConsoleReporter::new(global.quiet, redirect) {
         Ok(reporter) => reporter,
@@ -82,11 +90,17 @@ pub fn run(matches: &ArgMatches) -> ExitCode {
 }
 
 /// Turns the command line into a job. The error is a message about wrong usage.
-fn job(matches: &ArgMatches, tables: &Tables) -> Result<MergeJob, String> {
+pub fn job(
+    matches: &ArgMatches,
+    track_flags: &[&str],
+    threads: Option<u32>,
+    tables: &Tables,
+) -> Result<MergeJob, String> {
     let args = MergeArgs::from_arg_matches(matches).map_err(|err| err.to_string())?;
     let message = |err: Error| err.to_string();
-    let global = global_options(&args, tables).map_err(message)?;
-    let inputs = inputs(&args, matches, tables, global.normalize_language_ietf)?;
+    let global = global_options(&args, threads, tables).map_err(message)?;
+    let normalize = global.normalize_language_ietf;
+    let inputs = inputs(&args, matches, track_flags, tables, normalize)?;
     let uid = |text: &Option<String>| {
         let uid = text.as_deref().map(parse::segment_uid).transpose()?;
         uid.map(|uid| uid.resolve()).transpose()
@@ -120,7 +134,11 @@ fn parsed<T>(
     text.map(parse).transpose()
 }
 
-fn global_options(args: &MergeArgs, tables: &Tables) -> Result<GlobalOptions, Error> {
+fn global_options(
+    args: &MergeArgs,
+    threads: Option<u32>,
+    tables: &Tables,
+) -> Result<GlobalOptions, Error> {
     let normalize = parsed(args.normalize_language_ietf.as_deref(), parse::normalize)?;
     let normalize = normalize.unwrap_or_default();
     let language = |text: &str| lang::parse(text, tables, normalize);
@@ -168,8 +186,7 @@ fn global_options(args: &MergeArgs, tables: &Tables) -> Result<GlobalOptions, Er
             args.probe_range_percentage.as_deref(),
             parse::probe_range_percentage,
         )?,
-        // Only `encode` has the option.
-        threads: None,
+        threads,
     })
 }
 
@@ -209,12 +226,13 @@ fn attachments(args: &MergeArgs, matches: &ArgMatches) -> Result<Vec<AttachmentS
 fn inputs(
     args: &MergeArgs,
     matches: &ArgMatches,
+    track_flags: &[&str],
     tables: &Tables,
     normalize: Normalize,
 ) -> Result<Vec<InputSpec>, String> {
     let mut ids = vec!["inputs"];
     ids.extend(FILE_OPTIONS);
-    ids.extend(TRACK_FLAGS.iter().map(|flag| flag.name));
+    ids.extend(track_flags);
     let track_values = |id: &str, value: usize| -> &String {
         let values = matches.get_many::<String>(id);
         values
@@ -414,7 +432,8 @@ mod tests {
             .try_get_matches_from(start.iter().chain(args))
             .map_err(|err| err.to_string())?;
         let matches = matches.subcommand_matches("merge").expect("matches");
-        job(matches, &Tables::builtin())
+        let flags = TRACK_FLAGS.map(|flag| flag.name);
+        job(matches, &flags, None, &Tables::builtin())
     }
 
     fn paths(input: &InputSpec) -> Vec<&str> {

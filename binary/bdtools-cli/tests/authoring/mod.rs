@@ -1,5 +1,7 @@
 //! Writes small Blu-ray discs with clips from ffmpeg.
 
+#![allow(dead_code, reason = "every test binary uses a part of this module")]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

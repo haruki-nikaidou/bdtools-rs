@@ -40,6 +40,10 @@ fn main() -> ExitCode {
     match cli.command {
         Command::Bdinfo(args) => cmd::bdinfo::run(&args, cli.no_banner),
         Command::Completions { shell } => completions(shell),
+        Command::Encode(args) => {
+            let matches = matches.subcommand_matches("encode");
+            cmd::encode::run(&args, matches.expect("the matches of the subcommand"))
+        }
         Command::Extract(args) => cmd::extract::run(args),
         Command::Identify(args) => cmd::identify::run(args),
         Command::Info(args) => cmd::info::run(args),
