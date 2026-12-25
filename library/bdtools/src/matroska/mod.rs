@@ -13,6 +13,7 @@ pub mod cues;
 pub mod index;
 pub mod info;
 pub mod load;
+pub mod rewrite;
 pub mod schema;
 pub mod tags;
 #[cfg(test)]

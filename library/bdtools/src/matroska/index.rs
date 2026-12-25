@@ -51,7 +51,19 @@ pub struct SegmentIndex {
     pub first_cluster: Option<u64>,
     /// The known elements directly below the Segment, sorted by position.
     pub entries: Vec<Level1>,
+    /// The content of the SeekHeads in `entries`, in the same order.
+    pub seek_heads: Vec<SeekHead>,
     pub file_len: u64,
+}
+
+/// What a SeekHead points to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeekHead {
+    /// The absolute offset of the SeekHead.
+    pub pos: u64,
+    /// The IDs and the absolute offsets of the elements, as stored; a damaged file may name wrong
+    /// ones. Empty when the SeekHead cannot be decoded.
+    pub targets: Vec<(ElementId, u64)>,
 }
 
 impl SegmentIndex {
@@ -95,10 +107,10 @@ pub fn index_segment<R: Read + Seek>(r: &mut R, mode: ParseMode) -> Result<Segme
         }
         scanner.skip(&entry, end)?;
     }
-    if mode == ParseMode::Fast {
-        follow_seek_heads(&mut scanner, &mut entries, data_start, end)?;
-        entries.sort_unstable_by_key(|entry| entry.pos);
-    }
+    let seek_heads = match mode {
+        ParseMode::Fast => follow_seek_heads(&mut scanner, &mut entries, data_start, end)?,
+        ParseMode::Full => read_seek_heads(&mut scanner, &entries, data_start, end)?,
+    };
     Ok(SegmentIndex {
         ebml_header,
         segment_pos: segment.pos,
@@ -107,6 +119,7 @@ pub fn index_segment<R: Read + Seek>(r: &mut R, mode: ParseMode) -> Result<Segme
         data_start,
         first_cluster,
         entries,
+        seek_heads,
         file_len,
     })
 }
@@ -127,23 +140,22 @@ fn find_segment<R: Read + Seek>(scanner: &mut Scanner<R>) -> Result<Level1, Erro
 }
 
 /// Adds the elements that the SeekHeads in `entries` point to, directly or through other
-/// SeekHeads. Entries that point to something else than they promise are ignored.
+/// SeekHeads, and returns the SeekHeads. Targets that are something else than they should be are
+/// not added.
 fn follow_seek_heads<R: Read + Seek>(
     scanner: &mut Scanner<R>,
     entries: &mut Vec<Level1>,
     data_start: u64,
     end: u64,
-) -> Result<(), Error> {
+) -> Result<Vec<SeekHead>, Error> {
     let is_seek_head = |entry: &Level1| entry.id == ids::SEEK_HEAD;
     let mut seen: HashSet<u64> = entries.iter().map(|entry| entry.pos).collect();
     let mut pending: Vec<Level1> = entries.iter().copied().filter(is_seek_head).collect();
+    let mut seek_heads = Vec::new();
     while let Some(entry) = pending.pop() {
-        let seek_head = scanner.load(&entry, end)?;
-        for (id, position) in seek_head.find_all(ids::SEEK).filter_map(seek_target) {
-            let Some(pos) = data_start.checked_add(position).filter(|&pos| pos < end) else {
-                continue;
-            };
-            if !seen.insert(pos) {
+        let targets = seek_targets(&scanner.load(&entry, end)?, data_start);
+        for &(id, pos) in &targets {
+            if pos >= end || !seen.insert(pos) {
                 continue;
             }
             scanner.seek(pos)?;
@@ -157,8 +169,46 @@ fn follow_seek_heads<R: Read + Seek>(
                 pending.push(target);
             }
         }
+        seek_heads.push(SeekHead {
+            pos: entry.pos,
+            targets,
+        });
     }
-    Ok(())
+    entries.sort_unstable_by_key(|entry| entry.pos);
+    seek_heads.sort_unstable_by_key(|seek_head| seek_head.pos);
+    Ok(seek_heads)
+}
+
+/// Reads the SeekHeads in `entries`. The walk over the whole Segment does not depend on them, so
+/// a damaged one is not an error.
+fn read_seek_heads<R: Read + Seek>(
+    scanner: &mut Scanner<R>,
+    entries: &[Level1],
+    data_start: u64,
+    end: u64,
+) -> Result<Vec<SeekHead>, Error> {
+    let mut seek_heads = Vec::new();
+    for entry in entries.iter().filter(|entry| entry.id == ids::SEEK_HEAD) {
+        let targets = match scanner.load(entry, end) {
+            Ok(seek_head) => seek_targets(&seek_head, data_start),
+            Err(Error::Ebml { .. }) => Vec::new(),
+            Err(err) => return Err(err),
+        };
+        seek_heads.push(SeekHead {
+            pos: entry.pos,
+            targets,
+        });
+    }
+    Ok(seek_heads)
+}
+
+/// The IDs and absolute offsets in a SeekHead.
+fn seek_targets(seek_head: &Element, data_start: u64) -> Vec<(ElementId, u64)> {
+    seek_head
+        .find_all(ids::SEEK)
+        .filter_map(seek_target)
+        .filter_map(|(id, position)| Some((id, data_start.checked_add(position)?)))
+        .collect()
 }
 
 /// The ID and the relative position in a Seek element.
@@ -459,10 +509,19 @@ mod tests {
                 ids::TAGS
             ]
         );
-        assert_eq!(
-            index.entries[4].pos,
-            index.data_start + u64::try_from(tags_pos).unwrap()
-        );
+        let absolute = |pos: usize| index.data_start + u64::try_from(pos).unwrap();
+        assert_eq!(index.entries[4].pos, absolute(tags_pos));
+        let first = SeekHead {
+            pos: absolute(0),
+            targets: vec![
+                (ids::INFO, absolute(info_pos)),
+                (ids::SEEK_HEAD, absolute(second_pos)),
+            ],
+        };
+        assert_eq!(index.seek_heads[0], first);
+        assert_eq!(index.seek_heads[1].targets.len(), 4);
+        let full = self::index(&data, ParseMode::Full);
+        assert_eq!(full.seek_heads, index.seek_heads);
     }
 
     #[test]
