@@ -1,0 +1,62 @@
+//! The command line as clap types.
+
+use clap::{Parser, Subcommand};
+use clap_complete::Shell;
+
+/// The one-line description shown by the help page and the banner.
+pub const TAGLINE: &str = "Blu-ray toolkit: BDInfo reports, Matroska tools, FFmpeg encoding";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "bdtools",
+    bin_name = "bdtools",
+    version,
+    about = TAGLINE,
+    arg_required_else_help = true
+)]
+pub struct Cli {
+    /// Never print the banner
+    #[arg(long, global = true)]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "read by the first subcommand that opens with the banner"
+        )
+    )]
+    pub no_banner: bool,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Print a shell completion script to stdout
+    Completions {
+        /// The shell to generate the script for
+        shell: Shell,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::{CommandFactory as _, Parser as _};
+
+    use super::Cli;
+
+    #[test]
+    fn the_command_definition_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn no_banner_is_accepted_on_both_sides_of_the_subcommand() {
+        for args in [
+            ["bdtools", "--no-banner", "completions", "bash"],
+            ["bdtools", "completions", "bash", "--no-banner"],
+        ] {
+            assert!(Cli::try_parse_from(args).expect("parse").no_banner);
+        }
+    }
+}
