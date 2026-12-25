@@ -43,6 +43,10 @@ fn main() -> ExitCode {
         Command::Identify(args) => cmd::identify::run(args),
         Command::Info(args) => cmd::info::run(args),
         Command::List(args) => cmd::list::run(&args),
+        Command::Merge(_) => {
+            let matches = matches.subcommand_matches("merge");
+            cmd::merge::run(matches.expect("the matches of the subcommand"))
+        }
         Command::Propedit(args) => {
             let matches = matches.subcommand_matches("propedit");
             cmd::propedit::run(&args, matches.expect("the matches of the subcommand"))

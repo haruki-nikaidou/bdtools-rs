@@ -4,6 +4,7 @@ pub mod extract;
 pub mod identify;
 pub mod info;
 pub mod list;
+pub mod merge;
 pub mod propedit;
 
 use clap::{Parser, Subcommand};
@@ -51,6 +52,8 @@ pub enum Command {
     Info(info::InfoArgs),
     /// List languages, option values or input types
     List(list::ListArgs),
+    /// Mux tracks from one or more files into a Matroska file
+    Merge(Box<merge::MergeArgs>),
     /// Edit the headers of a Matroska file in place
     Propedit(Box<propedit::PropeditArgs>),
 }
