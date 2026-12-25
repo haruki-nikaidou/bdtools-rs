@@ -4,6 +4,7 @@
 //! until the packets of the stream files have been read.
 
 use crate::playlist::chapters::ChapterSummary;
+use crate::playlist::order::{self, PlaylistFilter};
 use crate::stream::{Pid, TsStreamType};
 use crate::ts::{bytes_to_f64, packet_size, round_long};
 
@@ -54,6 +55,13 @@ impl Disc {
     #[must_use]
     pub const fn full_size(&self) -> u64 {
         self.size.saturating_add(self.interleaved_size)
+    }
+
+    /// The playlists that `filter` keeps, as indices into `playlists` in
+    /// [presentation order](order::presentation_order).
+    #[must_use]
+    pub fn presentation_order(&self, filter: &PlaylistFilter) -> Vec<usize> {
+        order::presentation_order(&self.playlists, filter)
     }
 
     /// The names of the disc's special features in the order the report lists
@@ -361,6 +369,11 @@ pub(crate) mod fixtures {
             file_seconds: 0.0,
             streams: Vec::new(),
         }
+    }
+
+    /// Clips of the same length, one per name.
+    pub(crate) fn clips(names: &[&str], length: f64) -> Vec<ClipSummary> {
+        names.iter().map(|name| clip(name, length)).collect()
     }
 
     /// A playlist without streams, chapters and sizes.
