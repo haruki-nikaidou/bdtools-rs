@@ -3,15 +3,18 @@
 use std::path::PathBuf;
 
 use bdinfo::playlist::order::MAX_SHORT_PLAYLIST_SECONDS;
+use clap::builder::{OsStringValueParser, TypedValueParser as _};
 
 #[derive(Debug, clap::Args)]
 pub struct BdinfoArgs {
     /// BDMV folder or .iso image
-    #[arg(value_name = "BD_PATH")]
+    // Parsed as a plain string so that an empty argument reaches the path
+    // check and its message, instead of clap's own refusal.
+    #[arg(value_name = "BD_PATH", value_parser = OsStringValueParser::new().map(PathBuf::from))]
     pub bd_path: PathBuf,
 
     /// Report folder (default: BD_PATH; required for .iso)
-    #[arg(value_name = "REPORT_DEST")]
+    #[arg(value_name = "REPORT_DEST", value_parser = OsStringValueParser::new().map(PathBuf::from))]
     pub report_dest: Option<PathBuf>,
 
     /// List playlists and exit

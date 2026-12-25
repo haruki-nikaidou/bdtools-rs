@@ -500,7 +500,9 @@ fn unusable_paths_are_reported_before_the_scan() {
             vec![],
             format!("error: {missing} does not exist\n"),
         ),
+        (Path::new(""), vec![], "error:  does not exist\n".to_owned()),
         (&disc.0, vec![missing], not_a_folder(missing)),
+        (&disc.0, vec![""], not_a_folder("")),
         (&disc.0, vec![file_arg], not_a_folder(file_arg)),
         (&iso, vec![], no_dest.clone()),
         // A list needs no folder, but the check comes first.
