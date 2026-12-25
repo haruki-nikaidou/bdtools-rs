@@ -13,6 +13,7 @@ pub mod info;
 pub mod lang;
 pub mod matroska;
 pub mod mux;
+pub mod packetizer;
 pub mod propedit;
 pub mod report;
 pub mod rng;
