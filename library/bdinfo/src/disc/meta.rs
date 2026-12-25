@@ -36,6 +36,56 @@ pub(super) fn disc_title(xml: &[u8]) -> Option<String> {
     .flatten()
 }
 
+/// A picture named by a `bdmt_*.xml`.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Thumbnail {
+    pub(super) file_name: String,
+    /// Width and height in pixels, 0 when not stated.
+    pub(super) size: (u32, u32),
+}
+
+/// The pictures of the disc in a `bdmt_*.xml`.
+pub(super) fn thumbnails(xml: &[u8]) -> Vec<Thumbnail> {
+    with_document(xml, |document| {
+        document
+            .descendants()
+            .filter(|node| node.has_tag_name((DISCINFO, "thumbnail")))
+            .filter_map(|node| {
+                Some(Thumbnail {
+                    file_name: node.attribute("href")?.to_owned(),
+                    size: node
+                        .attribute("size")
+                        .and_then(parse_size)
+                        .unwrap_or((0, 0)),
+                })
+            })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// Parses `640x360`.
+fn parse_size(size: &str) -> Option<(u32, u32)> {
+    let (width, height) = size.split_once(['x', 'X'])?;
+    Some((width.trim().parse().ok()?, height.trim().parse().ok()?))
+}
+
+/// The chapter names in a `tnmt_*.xml`, in the order of the document. The
+/// `chapters` element is the root of the document or inside it.
+pub(super) fn chapter_names(xml: &[u8]) -> Vec<String> {
+    with_document(xml, |document| {
+        document
+            .descendants()
+            .find(|node| node.tag_name().name() == "chapters")
+            .into_iter()
+            .flat_map(|chapters| chapters.children())
+            .filter(|child| child.tag_name().name() == "name")
+            .map(text_of)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
 /// Parses a document and hands it to `read`. `None` when it is malformed.
 fn with_document<T>(xml: &[u8], read: impl FnOnce(&Document<'_>) -> T) -> Option<T> {
     let text = String::from_utf8_lossy(xml);
@@ -95,5 +145,35 @@ mod tests {
         // Broken after the title.
         let broken = [title_xml("A"), b"<".to_vec()].concat();
         assert_eq!(disc_title(&broken), None);
+    }
+
+    #[test]
+    fn thumbnails_have_a_name_and_perhaps_a_size() {
+        let xml = b"<disclib xmlns:di=\"urn:BDA:bdmv;discinfo\"><di:discinfo><di:description>\
+            <di:thumbnail href=\"small.jpg\" size=\"416x240\"/>\
+            <di:thumbnail href=\"large.jpg\" size=\"big\"/>\
+            <di:thumbnail size=\"1x1\"/><thumbnail href=\"other.jpg\"/>\
+            </di:description></di:discinfo></disclib>";
+        let expected = [("small.jpg", (416, 240)), ("large.jpg", (0, 0))];
+        assert_eq!(
+            thumbnails(xml),
+            expected.map(|(name, size)| Thumbnail {
+                file_name: name.to_owned(),
+                size
+            })
+        );
+        assert_eq!(thumbnails(b"<not xml"), []);
+    }
+
+    #[test]
+    fn chapter_names_keep_their_order_and_gaps() {
+        let names = "<name>One</name><name/><other>x</other><name>Three</name>";
+        let expected = ["One", "", "Three"];
+        let bare = format!("<chapters>{names}</chapters>");
+        assert_eq!(chapter_names(bare.as_bytes()), expected);
+        let inside = format!("<disclib xmlns=\"urn:a\"><chapters>{names}</chapters></disclib>");
+        assert_eq!(chapter_names(inside.as_bytes()), expected);
+        assert!(chapter_names(b"<names><name>One</name></names>").is_empty());
+        assert!(chapter_names(b"<chapters>").is_empty());
     }
 }

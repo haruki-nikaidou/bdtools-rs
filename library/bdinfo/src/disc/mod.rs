@@ -1,11 +1,16 @@
 //! What a disc is, apart from what its playlists play.
 //!
-//! This module is the first part of a disc scan.
+//! [`DiscStructure`] gives access to the playlists, clips and descriptive
+//! metadata of a disc for remuxing. The rest of this module is the first part of
+//! a disc scan.
 
 mod index;
 mod layout;
 mod meta;
 mod protection;
+mod structure;
+
+pub use structure::{CoverImage, DiscStructure};
 
 use layout::{Backups, Dir, Layout};
 

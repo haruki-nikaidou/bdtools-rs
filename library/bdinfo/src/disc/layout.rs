@@ -161,7 +161,6 @@ fn read_capped(reader: impl Read, name: &str, limit: u64) -> Result<Vec<u8>, BdE
 }
 
 /// The directories a disc is made of.
-#[allow(dead_code, reason = "read by the playlist scan, which does not exist yet")]
 #[derive(Debug)]
 pub(crate) struct Layout {
     pub(crate) bdmv: Dir,
