@@ -6,11 +6,15 @@
 
 pub mod aac;
 pub mod ac3;
+pub mod avc;
 pub mod dts;
 pub mod dts_hd;
 pub mod lpcm;
 pub mod mpa;
+pub mod mpeg2;
+pub mod mvc;
 pub mod truehd;
+pub mod vc1;
 
 use crate::bits::BitBuffer;
 use crate::stream::{TsAudioStream, TsStreamType};
