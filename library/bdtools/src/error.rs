@@ -25,3 +25,17 @@ pub enum Error {
     #[error("cancelled")]
     Cancelled,
 }
+
+impl Error {
+    /// Moves the position of an [`Error::Ebml`] by `base`, for errors that were found while
+    /// reading a part of a file that starts at `base`.
+    pub(crate) fn offset_by(self, base: u64) -> Self {
+        match self {
+            Self::Ebml { pos, msg } => Self::Ebml {
+                pos: pos + base,
+                msg,
+            },
+            other => other,
+        }
+    }
+}

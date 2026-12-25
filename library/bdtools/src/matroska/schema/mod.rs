@@ -84,6 +84,29 @@ impl ElementDef {
     }
 }
 
+/// The elements that enclose `id`, outermost first; empty when the schema does not know `id`.
+pub(crate) fn ancestors(id: ElementId) -> Vec<ElementId> {
+    let mut chain = Vec::new();
+    let mut current = id;
+    while let Some(&parent) = def(current).and_then(|def| def.parents.first()) {
+        chain.push(parent);
+        current = parent;
+    }
+    chain.reverse();
+    chain
+}
+
+/// Whether an element `id` ends the innermost element of `path` when that one has an unknown
+/// size. `path` lists the open elements, outermost first. An element the schema does not know
+/// never ends another one.
+pub(crate) fn ends_unknown_size(id: ElementId, path: &[ElementId]) -> bool {
+    let (Some(def), Some((&current, enclosing))) = (def(id), path.split_last()) else {
+        return false;
+    };
+    !def.is_child_of(current)
+        && (def.is_root() || enclosing.iter().any(|&parent| def.is_child_of(parent)))
+}
+
 /// The schema entry of `id`.
 pub fn def(id: ElementId) -> Option<&'static ElementDef> {
     let index = ELEMENTS.binary_search_by_key(&id, |def| def.id).ok()?;
