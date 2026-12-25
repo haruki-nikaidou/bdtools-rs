@@ -28,6 +28,11 @@ pub fn run(name: &str, args: &[&str]) -> String {
     run_in(Path::new("."), name, args)
 }
 
+/// Like [`run`], but returns stderr.
+pub fn stderr(name: &str, args: &[&str]) -> String {
+    outputs(Path::new("."), name, args).1
+}
+
 /// The directory of the generated media: `test-media` in the target directory of the workspace.
 pub fn media_dir() -> PathBuf {
     let target = Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -229,19 +234,24 @@ const CHAPTERS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 "#;
 
 fn run_in(dir: &Path, name: &str, args: &[&str]) -> String {
+    outputs(dir, name, args).0
+}
+
+/// Like [`run_in`], but returns stdout and stderr.
+fn outputs(dir: &Path, name: &str, args: &[&str]) -> (String, String) {
     let output = Command::new(tool(name))
         .args(args)
         .current_dir(dir)
         .output()
         .unwrap_or_else(|err| panic!("cannot run {name}: {err}"));
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(
         output.status.success(),
-        "{name} {args:?} failed with {}:\n{stdout}{}",
+        "{name} {args:?} failed with {}:\n{stdout}{stderr}",
         output.status,
-        String::from_utf8_lossy(&output.stderr)
     );
-    stdout
+    (stdout, stderr)
 }
 
 /// Returns the path of the file `name` in [`media_dir`] and lets `make` create it first when it
