@@ -30,6 +30,15 @@ licensed under the Creative Commons Attribution 4.0 International License
 (CC BY 4.0), https://creativecommons.org/licenses/by/4.0/. The table in
 library/bdtools/src/matroska/schema/table.rs is generated from it.
 
+library/bdtools/spec/ISO-639-2_utf-8.txt is an unmodified copy of the ISO 639-2
+code list published by the Library of Congress, the ISO 639-2 Registration
+Authority, https://www.loc.gov/standards/iso639-2/.
+
+library/bdtools/spec/language-subtag-registry is an unmodified copy of the IANA
+Language Subtag Registry (file date 2026-12-19),
+https://www.iana.org/assignments/language-subtag-registry/, a protocol registry
+that IANA makes available under CC0 1.0.
+
 Test fixtures
 -------------
 
