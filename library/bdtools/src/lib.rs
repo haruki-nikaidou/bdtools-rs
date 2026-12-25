@@ -1,5 +1,6 @@
 //! Matroska tooling, Blu-ray playlist remuxing and FFmpeg-backed encoding.
 
+pub mod chapters;
 pub mod context;
 pub mod ebml;
 pub mod error;
