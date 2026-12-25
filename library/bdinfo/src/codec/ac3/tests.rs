@@ -1,0 +1,961 @@
+use super::*;
+use crate::bits::testing::{buf, pack};
+
+/// A fresh audio stream of `stream_type`.
+fn stream(stream_type: TsStreamType) -> TsAudioStream {
+    let mut s = TsAudioStream::default();
+    s.base.stream_type = stream_type;
+    s
+}
+
+/// Runs [`scan`] over a packed frame and returns the mutated stream.
+fn run(stream_type: TsStreamType, fields: &[(u64, u32)]) -> TsAudioStream {
+    let mut s = stream(stream_type);
+    let mut b = buf(&pack(fields));
+    let mut tag = None;
+    scan(&mut s, &mut b, &mut tag);
+    assert_eq!(tag, None, "AC-3 never sets the tag");
+    s
+}
+
+/// The legacy-AC-3 (`bsid <= 10`) field prefix up to `acmod`: sync, CRC,
+/// `fscod`, `frmsizecod`, `bsid`, `bsmod`. The caller appends the channel
+/// fields. (`fscod` 0 = 48 kHz, `frmsizecod` 36 → 640 kbps.)
+fn legacy_prefix(fscod: u64, frmsizecod: u64, bsid: u64) -> Vec<(u64, u32)> {
+    vec![
+        (0x0B77, 16),
+        (0, 16),
+        (fscod, 2),
+        (frmsizecod, 6),
+        (bsid, 5),
+        (0, 3),
+    ]
+}
+
+#[test]
+fn legacy_ac3_5_1_core_fields() {
+    // acmod 7 (5.1): cmixlev + surmixlev present, LFE on, dialnorm 31 (DN -31).
+    let mut f = legacy_prefix(0, 36, 8);
+    f.extend_from_slice(&[
+        (7, 3),  // acmod = 3/2 (5.1)
+        (0, 2),  // cmixlev (acmod & 1, acmod != 1)
+        (0, 2),  // surmixlev (acmod & 4)
+        (1, 1),  // lfeon
+        (31, 5), // dialnorm
+        (0, 1),
+        (0, 1),
+        (0, 1),  // compre / langcode / audprodie absent
+        (0, 2),  // copyright + orig
+        (0, 16), // tail padding
+    ]);
+    let s = run(TsStreamType::Ac3Audio, &f);
+    assert_eq!(s.channel_count, 5);
+    assert_eq!(s.lfe, 1);
+    assert_eq!(s.sample_rate, 48_000);
+    assert_eq!(s.base.bit_rate, 640_000);
+    assert_eq!(s.dial_norm, -31);
+    assert_eq!(s.audio_mode, TsAudioMode::Unknown);
+    assert!(s.base.is_initialized);
+    assert!(!s.base.is_vbr);
+    // The headline strings (the AC-3 core line of a real TrueHD+AC-3 disc).
+    assert_eq!(s.description(), "5.1 / 48 kHz /   640 kbps / DN -31dB");
+    assert_eq!(s.codec_short_name(), "AC3");
+    assert_eq!(s.codec_name(), "Dolby Digital Audio");
+}
+
+#[test]
+fn legacy_stereo_dolby_surround_and_plain() {
+    // acmod 2 (2/0): a dsurmod of 2 means Dolby Surround.
+    let mut surround = legacy_prefix(0, 36, 8);
+    surround.extend_from_slice(&[
+        (2, 3), // acmod = 2/0
+        (2, 2), // dsurmod = 2 → Surround
+        (0, 1), // lfeon
+        (0, 5), // dialnorm
+        (0, 1),
+        (0, 1),
+        (0, 1),
+        (0, 2),
+        (0, 16),
+    ]);
+    let s = run(TsStreamType::Ac3Audio, &surround);
+    assert_eq!(s.channel_count, 2);
+    assert_eq!(s.audio_mode, TsAudioMode::Surround);
+
+    // dsurmod != 2 → the audio-mode default match picks Stereo for acmod 2.
+    let mut stereo = legacy_prefix(0, 36, 8);
+    stereo.extend_from_slice(&[
+        (2, 3),
+        (0, 2),
+        (0, 1),
+        (0, 5),
+        (0, 1),
+        (0, 1),
+        (0, 1),
+        (0, 2),
+        (0, 16),
+    ]);
+    let s = run(TsStreamType::Ac3Audio, &stereo);
+    assert_eq!(s.audio_mode, TsAudioMode::Stereo);
+}
+
+#[test]
+fn legacy_dual_mono_runs_the_1plus1_block() {
+    // acmod 0 (1+1): the channel_mode == 0 sub-block (skip 5 + three optional
+    // fields), and the audio-mode default match picks DualMono.
+    let mut f = legacy_prefix(0, 36, 8);
+    f.extend_from_slice(&[
+        (0, 3), // acmod = 1+1 (no cmixlev/surmixlev/dsurmod)
+        (0, 1), // lfeon
+        (0, 5), // dialnorm
+        (0, 1),
+        (0, 1),
+        (0, 1), // first triple of optional bools
+        (0, 5), // channel_mode==0: skipped 5
+        (0, 1),
+        (0, 1),
+        (0, 1), // second triple of optional bools
+        (0, 2),
+        (0, 16),
+    ]);
+    let s = run(TsStreamType::Ac3Audio, &f);
+    assert_eq!(s.channel_count, 2); // AC3_CHANNELS[0]
+    assert_eq!(s.audio_mode, TsAudioMode::DualMono);
+
+    // The same 1+1 block with the second triple of optional fields present →
+    // each true arm skips (8 / 8 / 7).
+    let mut f = legacy_prefix(0, 36, 8);
+    f.extend_from_slice(&[
+        (0, 3), // acmod 1+1
+        (0, 1),
+        (0, 5),
+        (0, 1),
+        (0, 1),
+        (0, 1), // first triple absent
+        (0, 5), // channel_mode==0 skip 5
+        (1, 1),
+        (0, 8), // skip 8
+        (1, 1),
+        (0, 8), // skip 8
+        (1, 1),
+        (0, 7), // skip 7
+        (0, 2),
+        (0, 16),
+    ]);
+    let s = run(TsStreamType::Ac3Audio, &f);
+    assert_eq!(s.channel_count, 2);
+}
+
+#[test]
+fn eac3_compr_field_present_is_skipped() {
+    // The E-AC-3 `compr` flag present → the 8-bit field is skipped.
+    let mut f: Vec<(u64, u32)> = vec![
+        (0x0B77, 16),
+        (0, 2),
+        (0, 3),
+        (0, 11),
+        (0, 2),
+        (1, 2),
+        (2, 3),
+        (0, 1),
+        (16, 5),
+        (0, 5),
+        (1, 1),
+        (0, 8), // compr present → skip 8
+    ];
+    f.push((0, 256));
+    let s = run(TsStreamType::Ac3PlusAudio, &f);
+    assert_eq!(s.channel_count, 2);
+}
+
+#[test]
+fn legacy_mono_takes_no_mix_skips() {
+    // acmod 1 (1/0): channel_mode & 1 is set but == 1, so no cmixlev skip; the
+    // AudioMode default switch leaves it Unknown.
+    let mut f = legacy_prefix(0, 36, 8);
+    f.extend_from_slice(&[
+        (1, 3), // acmod = 1/0 mono
+        (0, 1), // lfeon
+        (0, 5), // dialnorm
+        (0, 1),
+        (0, 1),
+        (0, 1),
+        (0, 2),
+        (0, 16),
+    ]);
+    let s = run(TsStreamType::Ac3Audio, &f);
+    assert_eq!(s.channel_count, 1); // AC3_CHANNELS[1]
+    assert_eq!(s.audio_mode, TsAudioMode::Unknown);
+}
+
+#[test]
+fn legacy_optional_bitstream_fields_are_skipped_when_present() {
+    // All three optional bools set in both triples (acmod 0 to reach the
+    // second triple): each true arm skips its field. Surmixlev also engaged
+    // via acmod 4 (3/0 → has a centre/surround mix the first `if` skips).
+    let mut f = legacy_prefix(0, 36, 8);
+    f.extend_from_slice(&[
+        (4, 3), // acmod 3/0: channel_mode & 4 → surmixlev skip
+        (0, 2), // surmixlev
+        (0, 1), // lfeon
+        (0, 5), // dialnorm
+        (1, 1),
+        (0, 8), // compre present → skip 8
+        (1, 1),
+        (0, 8), // langcode present → skip 8
+        (1, 1),
+        (0, 7), // audprodie present → skip 7
+        (0, 2),
+        (0, 16),
+    ]);
+    let s = run(TsStreamType::Ac3Audio, &f);
+    assert_eq!(s.channel_count, 3); // AC3_CHANNELS[4]
+}
+
+#[test]
+fn legacy_bsid6_extension_sets_audio_modes() {
+    // bsid 6 (the AC3-EX header): the xbsi2 fields decode dsurexmod 2 → Extended.
+    let mut ex = legacy_prefix(0, 36, 6);
+    ex.extend_from_slice(&[
+        (7, 3), // acmod 5.1
+        (0, 2),
+        (0, 2), // cmixlev + surmixlev
+        (1, 1), // lfeon
+        (0, 5), // dialnorm
+        (0, 1),
+        (0, 1),
+        (0, 1),
+        (0, 2),  // copyright + orig
+        (0, 1),  // xbsi1e absent → no 14-bit skip
+        (1, 1),  // xbsi2e present
+        (2, 2),  // dsurexmod = 2 → Extended
+        (0, 2),  // dheadphonmod
+        (0, 10), // remaining xbsi2 bits
+        (0, 16),
+    ]);
+    let s = run(TsStreamType::Ac3Audio, &ex);
+    assert_eq!(s.audio_mode, TsAudioMode::Extended);
+    assert_eq!(s.codec_short_name(), "AC3-EX");
+    assert_eq!(s.channel_description(), "5.1-EX");
+
+    // xbsi1e present (14-bit skip), xbsi2e present but dsurexmod != 2 → not
+    // Extended (the audio-mode default match then leaves Unknown for acmod 7).
+    let mut not_ex = legacy_prefix(0, 36, 6);
+    not_ex.extend_from_slice(&[
+        (7, 3),
+        (0, 2),
+        (0, 2),
+        (1, 1),
+        (0, 5),
+        (0, 1),
+        (0, 1),
+        (0, 1),
+        (0, 2),
+        (1, 1),
+        (0, 14), // xbsi1e present → skip 14
+        (1, 1),
+        (0, 2),
+        (0, 2),
+        (0, 10), // xbsi2e present, dsurexmod 0
+        (0, 16),
+    ]);
+    let s = run(TsStreamType::Ac3Audio, &not_ex);
+    assert_eq!(s.audio_mode, TsAudioMode::Unknown);
+
+    // Both xbsi flags absent → the bsid==6 block skips both inner branches.
+    let mut bare = legacy_prefix(0, 36, 6);
+    bare.extend_from_slice(&[
+        (7, 3),
+        (0, 2),
+        (0, 2),
+        (1, 1),
+        (0, 5),
+        (0, 1),
+        (0, 1),
+        (0, 1),
+        (0, 2),
+        (0, 1),
+        (0, 1),
+        (0, 16),
+    ]);
+    let s = run(TsStreamType::Ac3Audio, &bare);
+    assert_eq!(s.audio_mode, TsAudioMode::Unknown);
+    assert_eq!(s.channel_count, 5);
+}
+
+#[test]
+fn legacy_sample_rate_codes_and_reset() {
+    let with_fscod = |fscod| {
+        let mut f = legacy_prefix(fscod, 36, 8);
+        f.extend_from_slice(&[
+            (1, 3),
+            (0, 1),
+            (0, 5),
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (0, 2),
+            (0, 16),
+        ]);
+        run(TsStreamType::Ac3Audio, &f).sample_rate
+    };
+    assert_eq!(with_fscod(0), 48_000);
+    assert_eq!(with_fscod(1), 44_100);
+    assert_eq!(with_fscod(2), 32_000);
+    // fscod 3 (reserved) → sample_rate 0. Pre-set the field to prove it resets.
+    let mut s = stream(TsStreamType::Ac3Audio);
+    s.sample_rate = 99_999;
+    let mut f = legacy_prefix(3, 36, 8);
+    f.extend_from_slice(&[
+        (1, 3),
+        (0, 1),
+        (0, 5),
+        (0, 1),
+        (0, 1),
+        (0, 1),
+        (0, 2),
+        (0, 16),
+    ]);
+    let mut b = buf(&pack(&f));
+    let mut tag = None;
+    scan(&mut s, &mut b, &mut tag);
+    assert_eq!(s.sample_rate, 0);
+}
+
+#[test]
+fn legacy_high_frame_size_code_leaves_bitrate_unset() {
+    // frmsizecod 62 → index 31 (past the 19-entry table): bit_rate stays 0.
+    let mut f = legacy_prefix(0, 62, 8);
+    f.extend_from_slice(&[
+        (1, 3),
+        (0, 1),
+        (0, 5),
+        (0, 1),
+        (0, 1),
+        (0, 1),
+        (0, 2),
+        (0, 16),
+    ]);
+    let s = run(TsStreamType::Ac3Audio, &f);
+    assert_eq!(s.base.bit_rate, 0);
+}
+
+#[test]
+fn legacy_low_sample_rate_shift_by_bsid() {
+    // sr_shift = max(bsid, 8) - 8 right-shifts BOTH the sample rate and the table
+    // bit rate: bsid <= 8 → no shift; bsid 9 → halve; bsid 10 → quarter (the AC-3
+    // "low-sample-rate" variants; FFmpeg parity, ATSC A/52 §5.4.1).
+    let rate_and_bitrate = |bsid| {
+        // fscod 0 (48 kHz) / frmsizecod 36 (640 kbps), acmod 5.1.
+        let mut f = legacy_prefix(0, 36, bsid);
+        f.extend_from_slice(&[
+            (7, 3),
+            (0, 2),
+            (0, 2),
+            (1, 1),
+            (0, 5),
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (0, 2),
+            (0, 16),
+        ]);
+        let s = run(TsStreamType::Ac3Audio, &f);
+        (s.sample_rate, s.base.bit_rate)
+    };
+    // bsid < 8 → sr_shift 0: the unshifted 48 kHz / 640 kbps (no low-rate variant).
+    assert_eq!(rate_and_bitrate(7), (48_000, 640_000));
+    // bsid 9 → sr_shift 1: 24 kHz / 320 kbps.
+    assert_eq!(rate_and_bitrate(9), (24_000, 320_000));
+    // bsid 10 → sr_shift 2: 12 kHz / 160 kbps.
+    assert_eq!(rate_and_bitrate(10), (12_000, 160_000));
+}
+
+#[test]
+fn rejects_non_ac3_sync_and_short_buffers() {
+    // Wrong sync word → untouched.
+    let mut s = stream(TsStreamType::Ac3Audio);
+    let mut b = buf(&[0x00, 0x00, 0x24, 0x40, 0xE1, 0xF8, 0x00, 0x00]);
+    scan(&mut s, &mut b, &mut None);
+    assert!(!s.base.is_initialized);
+    assert_eq!(s.channel_count, 0);
+
+    // Exactly one sync byte wrong is still rejected (each half of the `||`).
+    for [b0, b1] in [[0x0B_u8, 0x00], [0x00, 0x77]] {
+        let mut s = stream(TsStreamType::Ac3Audio);
+        let mut b = buf(&[b0, b1, 0x24, 0x40, 0xE1, 0xF8, 0x00, 0x00]);
+        scan(&mut s, &mut b, &mut None);
+        assert_eq!(
+            s.channel_count, 0,
+            "sync {b0:02X} {b1:02X} must be rejected"
+        );
+    }
+
+    // Valid sync but too short for the 4-byte header read → untouched.
+    let mut s = stream(TsStreamType::Ac3Audio);
+    let mut b = buf(&[0x0B, 0x77, 0x24, 0x40]);
+    scan(&mut s, &mut b, &mut None);
+    assert!(!s.base.is_initialized);
+
+    // An already-initialized stream returns immediately.
+    let mut s = stream(TsStreamType::Ac3Audio);
+    s.base.is_initialized = true;
+    let mut b = buf(&pack(&legacy_prefix(0, 36, 8)));
+    scan(&mut s, &mut b, &mut None);
+    assert_eq!(s.channel_count, 0); // never parsed
+}
+
+/// The E-AC-3 (`bsid > 10`) field prefix up to `dialnorm_ext`, with no
+/// dependent core (`frame_type` 0). `bsid` 16 keeps it on the E-AC-3 branch.
+fn eac3_prefix(
+    frame_type: u64,
+    frame_size_field: u64,
+    sr_code: u64,
+    num_blocks: u64,
+    acmod: u64,
+    lfe: u64,
+) -> Vec<(u64, u32)> {
+    vec![
+        (0x0B77, 16),
+        (frame_type, 2),
+        (0, 3),
+        (frame_size_field, 11),
+        (sr_code, 2),
+        (num_blocks, 2),
+        (acmod, 3),
+        (lfe, 1),
+        (16, 5), // bsid (> 10 → E-AC-3)
+        (0, 5),  // dialnorm_ext
+        (0, 1),  // compr absent
+    ]
+}
+
+#[test]
+fn eac3_basic_stereo_no_emdf() {
+    let mut f = eac3_prefix(0, 0, 0, 1, 2, 0);
+    f.push((0, 256)); // zero tail: the EMDF sync scan never matches
+    let s = run(TsStreamType::Ac3PlusAudio, &f);
+    assert_eq!(s.channel_count, 2); // AC3_CHANNELS[2]
+    assert_eq!(s.audio_mode, TsAudioMode::Stereo);
+    assert_eq!(s.sample_rate, 48_000);
+    // bit_rate = trunc(4.0 * frame_size * sample_rate / (num_blocks * 256));
+    // frame_size = (0 + 1) << 1 = 2 → 4*2*48000/256 = 1500.
+    assert_eq!(s.base.bit_rate, 1500);
+    assert!(s.base.is_initialized);
+    assert!(!s.has_extensions);
+    assert_eq!(s.codec_short_name(), "AC3+");
+    assert_eq!(s.codec_name(), "Dolby Digital Plus Audio");
+}
+
+#[test]
+fn eac3_sr_code_3_halves_rate_and_uses_six_blocks() {
+    // sr_code 3 → read the fscod2 field (here 1 = 44.1 kHz table value) and,
+    // per the reduced-rate spec, report half of it with the fixed 6 blocks.
+    let mut f: Vec<(u64, u32)> = vec![
+        (0x0B77, 16),
+        (0, 2), // frame_type
+        (0, 3),
+        (0, 11), // frame_size_field → frameSize 2
+        (3, 2),  // sr_code == 3
+        (1, 2),  // fscod2 → 44.1 kHz table value, halved to 22.05 kHz
+        (2, 3),  // acmod 2/0
+        (0, 1),  // lfe
+        (16, 5), // bsid
+        (0, 5),  // dialnorm_ext
+        (0, 1),  // compr
+    ];
+    f.push((0, 256));
+    let s = run(TsStreamType::Ac3PlusAudio, &f);
+    assert_eq!(s.sample_rate, 22_050);
+    // num_blocks = 6 → trunc(4*2*22050/(6*256)) = trunc(114.84) = 114.
+    assert_eq!(s.base.bit_rate, 114);
+}
+
+#[test]
+fn eac3_sr_code_3_fscod2_zero_is_24khz() {
+    // fscod2 == 0 selects the 48 kHz table value → reduced rate 24 kHz.
+    let mut f: Vec<(u64, u32)> = vec![
+        (0x0B77, 16),
+        (0, 2), // frame_type
+        (0, 3),
+        (0, 11), // frame_size_field → frameSize 2
+        (3, 2),  // sr_code == 3
+        (0, 2),  // fscod2 → 48 kHz table value, halved to 24 kHz
+        (2, 3),  // acmod 2/0
+        (0, 1),  // lfe
+        (16, 5), // bsid
+        (0, 5),  // dialnorm_ext
+        (0, 1),  // compr
+    ];
+    f.push((0, 256));
+    let s = run(TsStreamType::Ac3PlusAudio, &f);
+    assert_eq!(s.sample_rate, 24_000);
+    // num_blocks = 6 → trunc(4*2*24000/(6*256)) = trunc(125.0) = 125.
+    assert_eq!(s.base.bit_rate, 125);
+}
+
+#[test]
+fn eac3_channel_mode_zero_runs_the_extra_skip() {
+    // acmod 0 (1+1): the E-AC-3 channel_mode==0 sub-block (skip 5 + one bool).
+    let mut f: Vec<(u64, u32)> = vec![
+        (0x0B77, 16),
+        (0, 2),
+        (0, 3),
+        (0, 11),
+        (0, 2),
+        (1, 2),  // num_blocks 1
+        (0, 3),  // acmod 0
+        (0, 1),  // lfe
+        (16, 5), // bsid
+        (0, 5),  // dialnorm_ext
+        (0, 1),  // compr absent
+        (0, 5),  // channel_mode==0 skip 5
+        (1, 1),
+        (0, 8), // the inner bool present → skip 8
+    ];
+    f.push((0, 256));
+    let s = run(TsStreamType::Ac3PlusAudio, &f);
+    assert_eq!(s.channel_count, 2); // AC3_CHANNELS[0]
+    assert_eq!(s.audio_mode, TsAudioMode::DualMono);
+
+    // The same 1+1 block with the inner optional bool absent (its false arm).
+    let mut f: Vec<(u64, u32)> = vec![
+        (0x0B77, 16),
+        (0, 2),
+        (0, 3),
+        (0, 11),
+        (0, 2),
+        (1, 2),
+        (0, 3), // acmod 0
+        (0, 1),
+        (16, 5),
+        (0, 5),
+        (0, 1),
+        (0, 5), // channel_mode==0 skip 5
+        (0, 1), // inner bool absent → no skip
+    ];
+    f.push((0, 256));
+    let s = run(TsStreamType::Ac3PlusAudio, &f);
+    assert_eq!(s.channel_count, 2);
+}
+
+#[test]
+fn eac3_dependent_substream_clones_core_and_remaps_channels() {
+    // frame_type 1 (dependent): clone the core (carrying the pre-set bit rate),
+    // then channel_remapping present → channels from the chanmap + the core's
+    // bit rate folded into the total.
+    let mut s = stream(TsStreamType::Ac3PlusAudio);
+    s.base.bit_rate = 5000; // the clone copies this → the core's bit_rate
+    let chanmap: u64 = 0x0400; // one object group (bit 5 MSB-first) → ac3_chan_map = 2
+    let mut f: Vec<(u64, u32)> = vec![
+        (0x0B77, 16),
+        (1, 2), // frame_type = dependent
+        (0, 3),
+        (0, 11),
+        (0, 2),
+        (1, 2), // frameSize 2, sr 48k, numBlocks 1
+        // acmod 3 (3/0): AC3_CHANNELS[3]=3 != the remapped 2, so the post-remap
+        // `channel_count == 0` guard must NOT overwrite the remapped count.
+        (3, 3),
+        (0, 1),  // lfe
+        (16, 5), // bsid
+        (0, 5),  // dialnorm_ext
+        (0, 1),  // compr absent
+        (1, 1),  // channel_remapping present
+        (chanmap, 16),
+    ];
+    f.push((0, 256)); // zero tail → no EMDF
+    let mut b = buf(&pack(&f));
+    scan(&mut s, &mut b, &mut None);
+    assert!(s.core_stream.is_some());
+    assert_eq!(s.channel_count, 2); // 0 (core) + ac3_chan_map = 2 (not AC3_CHANNELS[3])
+    assert_eq!(s.lfe, 0); // taken from the core's LFE
+    assert_eq!(s.audio_mode, TsAudioMode::Unknown); // acmod 3 → default switch arm
+    // bit_rate = frame calc (1500) + core bit_rate (5000).
+    assert_eq!(s.base.bit_rate, 6500);
+    assert!(s.base.is_initialized);
+
+    // frame_type 1 but no channel_remapping → channels from acmod, LFE from the
+    // field; the core is still cloned (so the bit rate still folds in 0).
+    let mut f: Vec<(u64, u32)> = vec![
+        (0x0B77, 16),
+        (1, 2),
+        (0, 3),
+        (0, 11),
+        (0, 2),
+        (1, 2),
+        (2, 3),
+        (1, 1),
+        (16, 5),
+        (0, 5),
+        (0, 1),
+        (0, 1), // channel_remapping absent
+    ];
+    f.push((0, 256));
+    let s = run(TsStreamType::Ac3PlusAudio, &f);
+    assert_eq!(s.channel_count, 2); // AC3_CHANNELS[2]
+    assert_eq!(s.lfe, 1); // from the lfe field
+    assert!(s.core_stream.is_some());
+}
+
+/// An E-AC-3 frame whose body (`frame_type` 0, acmod 2) is followed by an EMDF
+/// container starting with the `0x5838` sync; `emdf_tail` supplies the bytes
+/// after that sync.
+fn eac3_with_emdf(emdf_tail: &[(u64, u32)]) -> Vec<(u64, u32)> {
+    let mut f: Vec<(u64, u32)> = vec![
+        (0x0B77, 16),
+        (0, 2),
+        (0, 3),
+        (0, 11),
+        (0, 2),
+        (1, 2),
+        (2, 3),
+        (0, 1),
+        (16, 5),
+        (0, 5),
+        (0, 1),
+        (0x5838, 16), // emdf_sync → found on the first window
+    ];
+    f.extend_from_slice(emdf_tail);
+    f
+}
+
+#[test]
+fn eac3_emdf_versioned_payload_is_skipped() {
+    // emdf_version 1 (> 0): the whole container is skipped by bit count.
+    let mut tail = vec![(2, 16), (1, 2)]; // container_size 2, version 1
+    tail.push((0, 64));
+    let s = run(TsStreamType::Ac3PlusAudio, &eac3_with_emdf(&tail));
+    assert!(!s.has_extensions);
+    assert_eq!(s.channel_count, 2);
+
+    // emdf_version field 3 → an extra 2-bit read is added to the version.
+    let mut tail = vec![(2, 16), (3, 2), (0, 2)];
+    tail.push((0, 64));
+    let s = run(TsStreamType::Ac3PlusAudio, &eac3_with_emdf(&tail));
+    assert!(!s.has_extensions);
+}
+
+#[test]
+fn eac3_emdf_joc_payload_sets_atmos_extension() {
+    // version 0 path: the temp==7 skip, a first payload (id 1..15), the payload
+    // loop body (id 0x1F), then the terminating id-14 JOC payload whose nonzero
+    // object-count bits raise has_extensions (Atmos).
+    let tail = vec![
+        (0, 16),   // container_size
+        (0, 2),    // emdf_version = 0
+        (7, 3),    // temp == 7 → skip 2
+        (0, 2),    // [skipped]
+        (1, 5),    // emdf_payload_id = 1 (in 1..16)
+        (0, 7),    // emdf_payload_config (all flags clear)
+        (0, 8),    // payload_size = 0
+        (0, 1),    // bs_skip_bits(payload_size + 1)
+        (0x1F, 5), // loop: id 0x1F → skip 5
+        (0, 5),    // [skipped]
+        (0, 7),    // emdf_payload_config
+        (0, 8),    // payload_size = 0
+        (0, 1),    // read_bits4(payload_size + 1)
+        (14, 5),   // loop: id 14 → exit
+        (0, 7),    // final emdf_payload_config
+        (0, 12),   // bs_skip_bits(12)
+        (1, 6),    // joc_num_objects_bits = 1 (> 0) → has_extensions
+        (0, 64),
+    ];
+    let s = run(TsStreamType::Ac3PlusAudio, &eac3_with_emdf(&tail));
+    assert!(s.has_extensions);
+    // With Atmos the codec strings switch to the /Atmos spellings.
+    assert_eq!(s.codec_short_name(), "AC3+");
+    assert_eq!(s.codec_name(), "Dolby Digital Plus/Atmos Audio");
+}
+
+#[test]
+fn eac3_emdf_payload_config_with_all_fields_present() {
+    // Drive every branch of emdf_payload_config: sample_offset present (skip 12),
+    // each of the three optional descriptors present, and discard_unknown set
+    // (so the trailing alignment branch is skipped).
+    let tail = vec![
+        (0, 16), // container_size
+        (0, 2),  // version 0
+        (0, 3),  // temp != 7
+        (1, 5),  // payload id 1
+        // emdf_payload_config, all flags set:
+        (1, 1),
+        (0, 12), // sample_offset_e → skip 12
+        (1, 1),
+        (0, 11), // duration → skip 11
+        (1, 1),
+        (0, 2), // group id → skip 2
+        (1, 1),
+        (0, 8),  // reserved → skip 8
+        (1, 1),  // discard_unknown_payload = 1 → no alignment branch
+        (0, 8),  // payload_size = 0
+        (0, 1),  // bs_skip_bits(1)
+        (14, 5), // loop exits immediately on id 14
+        // final JOC block with zero objects → no extension:
+        (0, 1),
+        (0, 1),
+        (0, 1),
+        (0, 1),
+        (1, 1), // emdf_payload_config (discard set)
+        (0, 8),
+        (0, 1),
+        (0, 12), // bs_skip_bits(12)
+        (0, 6),  // joc_num_objects_bits = 0
+        (0, 64),
+    ];
+    let s = run(TsStreamType::Ac3PlusAudio, &eac3_with_emdf(&tail));
+    assert!(!s.has_extensions);
+}
+
+#[test]
+fn eac3_emdf_payload_loop_runs_to_end_of_buffer() {
+    // version 0, a first payload id of 0 (skips the `id in 1..16` block), then a
+    // payload loop whose ids are never 0x1F nor 14: it consumes payloads until
+    // the buffer is exhausted, leaving the final `id == 14` guard false.
+    let tail = vec![
+        (0, 16), // container_size
+        (0, 2),  // version 0
+        (0, 3),  // temp != 7
+        (0, 5),  // emdf_payload_id 0 → the 1..16 block is skipped
+        (0, 48), // zero payloads (id 0, never 0x1F/14) until position >= length
+    ];
+    let s = run(TsStreamType::Ac3PlusAudio, &eac3_with_emdf(&tail));
+    assert!(!s.has_extensions);
+}
+
+#[test]
+fn eac3_emdf_payload_config_alignment_branch() {
+    // sample_offset_e clear + discard_unknown clear → the payload_frame_aligned
+    // inner branch runs (skip 9).
+    let tail = vec![
+        (0, 16), // container_size
+        (0, 2),  // version 0
+        (0, 3),  // temp != 7
+        (1, 5),  // payload id 1
+        // emdf_payload_config: sample_offset clear, descriptors clear, discard 0:
+        (0, 1),
+        (0, 1),
+        (0, 1),
+        (0, 1),
+        (0, 1), // discard_unknown_payload = 0 → bs_skip_bits(1) then …
+        (0, 1), // [the bs_skip_bits(1)]
+        (1, 1),
+        (0, 9), // payload_frame_aligned present → skip 9
+        (0, 8),
+        (0, 1),  // payload_size 0, bs_skip_bits(1)
+        (14, 5), // loop exits on id 14
+        (0, 7),  // final emdf_payload_config (discard clear, sample_offset clear)
+        (0, 12),
+        (0, 6),
+        (0, 64),
+    ];
+    let s = run(TsStreamType::Ac3PlusAudio, &eac3_with_emdf(&tail));
+    assert!(!s.has_extensions);
+}
+
+/// The EMDF payload sequence that, parsed at `version == 0`, reaches an id-14
+/// JOC payload with a nonzero object count (→ `has_extensions`). `temp` selects the
+/// 3-bit `temp` field (7 triggers the extra 2-bit skip).
+fn joc_payload_seq(temp: u64) -> Vec<(u64, u32)> {
+    vec![
+        (temp, 3),
+        (0, 2), // skipped only when temp == 7
+        (1, 5), // first payload id (1..16)
+        (0, 7),
+        (0, 8),
+        (0, 1),
+        (0x1F, 5), // loop body: id 0x1F → skip 5
+        (0, 5),
+        (0, 7),
+        (0, 8),
+        (0, 1),
+        (14, 5), // loop exit on id 14
+        (0, 7),
+        (0, 12),
+        (1, 6), // joc_num_objects_bits = 1 → has_extensions
+    ]
+}
+
+#[test]
+fn eac3_emdf_skipped_first_payload_id_still_reaches_joc() {
+    // A first payload id of 0 (or 16) is outside the `id in 1..16` block, so it
+    // is skipped and the loop reads the id-14 JOC payload directly. Pins the
+    // `> 0 && < 16` bounds: a wrong comparison would wrongly *consume* the
+    // payload and lose the JOC.
+    for first_id in [0_u64, 16] {
+        let mut tail = vec![
+            (0, 16), // container_size
+            (0, 2),  // version 0
+            (0, 3),  // temp != 7
+            (first_id, 5),
+            (14, 5), // the loop immediately reads the id-14 JOC payload
+            (0, 7),
+            (0, 12),
+            (1, 6), // joc = 1 → has_extensions
+            (0, 64),
+        ];
+        tail.push((0, 64));
+        let s = run(TsStreamType::Ac3PlusAudio, &eac3_with_emdf(&tail));
+        assert!(
+            s.has_extensions,
+            "first payload id {first_id} should skip to the JOC"
+        );
+    }
+}
+
+#[test]
+fn eac3_emdf_versioned_container_hides_a_latent_joc() {
+    // A version-1 container is skipped wholesale, so even a byte sequence that
+    // *would* parse as a JOC at version 0 raises nothing. Pins the `version > 0`
+    // test (`< 0` would fall through and parse the latent JOC).
+    let mut tail = vec![(16, 16), (1, 2)]; // container_size 16, version 1 (skip 126 bits)
+    tail.extend(joc_payload_seq(7));
+    tail.push((0, 128));
+    let s = run(TsStreamType::Ac3PlusAudio, &eac3_with_emdf(&tail));
+    assert!(!s.has_extensions);
+}
+
+#[test]
+fn eac3_emdf_sync_found_at_odd_bit_offset() {
+    // The EMDF sync sits one bit past the container start, so only the
+    // bit-by-bit rewind scan (`seek(-2)` + skip 1) finds it; a forward seek or an
+    // early break would miss it and leave the stream un-flagged.
+    let mut f: Vec<(u64, u32)> = vec![
+        (0x0B77, 16),
+        (0, 2),
+        (0, 3),
+        (0, 11),
+        (0, 2),
+        (1, 2),
+        (2, 3),
+        (0, 1),
+        (16, 5),
+        (0, 5),
+        (0, 1),
+        (0, 1),       // one junk bit → the sync is not byte-aligned
+        (0x5838, 16), // emdf_sync at bit offset 1
+        (0, 16),      // container_size
+        (0, 2),       // version 0
+        (0, 3),       // temp != 7
+        (0, 5),       // first payload id 0 → skip to the loop
+        (14, 5),      // JOC payload
+        (0, 7),
+        (0, 12),
+        (1, 6), // joc = 1 → has_extensions
+    ];
+    f.push((0, 128));
+    let s = run(TsStreamType::Ac3PlusAudio, &f);
+    assert!(s.has_extensions);
+}
+
+#[test]
+fn dialnorm_paths_by_stream_type() {
+    // E-AC-3 (bsid 16) on a *second* frame (channel_count already > 0):
+    // dial_norm comes from dialnorm_ext.
+    let mut s = stream(TsStreamType::Ac3PlusAudio);
+    s.channel_count = 6; // second_frame = true
+    let mut f: Vec<(u64, u32)> = vec![
+        (0x0B77, 16),
+        (0, 2),
+        (0, 3),
+        (0, 11),
+        (0, 2),
+        (1, 2),
+        (2, 3),
+        (0, 1),
+        (16, 5),
+        (27, 5), // dialnorm_ext = 27 → DN -27
+        (0, 1),
+    ];
+    f.push((0, 256));
+    let mut b = buf(&pack(&f));
+    scan(&mut s, &mut b, &mut None);
+    assert_eq!(s.dial_norm, -27);
+
+    // Secondary E-AC-3 never carries dial_norm (the outer not-secondary guard).
+    let mut f: Vec<(u64, u32)> = vec![
+        (0x0B77, 16),
+        (0, 2),
+        (0, 3),
+        (0, 11),
+        (0, 2),
+        (1, 2),
+        (2, 3),
+        (0, 1),
+        (16, 5),
+        (27, 5),
+        (0, 1),
+    ];
+    f.push((0, 256));
+    let s = run(TsStreamType::Ac3PlusSecondaryAudio, &f);
+    assert_eq!(s.dial_norm, 0);
+
+    // E-AC-3 on a *first* frame (no prior channels → second_frame false): neither
+    // dial_norm arm applies, so the field stays 0 even with a nonzero dialnorm_ext
+    // (the `Ac3PlusAudio && second_frame` guard must be a conjunction).
+    let mut f: Vec<(u64, u32)> = vec![
+        (0x0B77, 16),
+        (0, 2),
+        (0, 3),
+        (0, 11),
+        (0, 2),
+        (1, 2),
+        (2, 3),
+        (0, 1),
+        (16, 5),
+        (27, 5), // dialnorm_ext = 27, but second_frame is false
+        (0, 1),
+    ];
+    f.push((0, 256));
+    let s = run(TsStreamType::Ac3PlusAudio, &f);
+    assert_eq!(s.dial_norm, 0);
+}
+
+#[test]
+fn eac3_plus_bsid6_first_frame_defers_initialization() {
+    // An AC3+ stream whose first frame is the legacy (bsid 6) core: with no
+    // prior channels (second_frame false) the codec defers initialization, and
+    // dial_norm still comes from the legacy dialnorm field.
+    let mut first = legacy_prefix(0, 36, 6);
+    first.extend_from_slice(&[
+        (7, 3),
+        (0, 2),
+        (0, 2),
+        (1, 1),
+        (20, 5),
+        (0, 1),
+        (0, 1),
+        (0, 1),
+        (0, 2),
+        (0, 1),
+        (0, 1),
+        (0, 16),
+    ]);
+    let s = run(TsStreamType::Ac3PlusAudio, &first);
+    assert!(!s.base.is_initialized); // deferred
+    assert_eq!(s.dial_norm, -20);
+
+    // A later frame (channels already present → second_frame) initializes.
+    let mut s = stream(TsStreamType::Ac3PlusAudio);
+    s.channel_count = 5;
+    let mut b = buf(&pack(&first));
+    scan(&mut s, &mut b, &mut None);
+    assert!(s.base.is_initialized);
+}
+
+#[test]
+fn ac3_chan_map_counts_object_groups() {
+    // The MSB-first bit for channel-map position `pos`.
+    let bit = |pos: u32| 1_u32.wrapping_shl(15_u32.wrapping_sub(pos));
+    // Only bit positions 5, 6, 9, 10, 11 each contribute 2.
+    assert_eq!(ac3_chan_map(0), 0);
+    for pos in [5_u32, 6, 9, 10, 11] {
+        assert_eq!(ac3_chan_map(bit(pos)), 2, "pos {pos}");
+    }
+    // A position that is not an object group contributes nothing.
+    assert_eq!(ac3_chan_map(bit(0)), 0);
+    assert_eq!(ac3_chan_map(bit(8)), 0);
+    // All five object groups together → 10.
+    let all = [5_u32, 6, 9, 10, 11].iter().fold(0_u32, |a, &p| a | bit(p));
+    assert_eq!(ac3_chan_map(all), 10);
+}

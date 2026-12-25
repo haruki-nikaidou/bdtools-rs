@@ -357,7 +357,7 @@ pub(crate) mod testing {
     }
 
     /// Packs `(value, bit width)` fields most significant bit first; the last
-    /// byte is padded with zero bits.
+    /// byte is padded with zero bits, and so is a field wider than 64 bits.
     pub(crate) fn pack(fields: &[(u64, u32)]) -> Vec<u8> {
         let mut bytes = Vec::new();
         let mut used = 0;
@@ -366,7 +366,7 @@ pub(crate) mod testing {
                 if used % 8 == 0 {
                     bytes.push(0);
                 }
-                let bit = (value >> shift & 1) as u8;
+                let bit = (value.checked_shr(shift).unwrap_or(0) & 1) as u8;
                 *bytes.last_mut().expect("a byte was pushed") |= bit << (7 - used % 8);
                 used += 1;
             }

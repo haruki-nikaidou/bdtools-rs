@@ -1,0 +1,122 @@
+use super::*;
+use crate::bits::testing::buf;
+use crate::stream::TsStreamType;
+
+/// Builds a ≥5-byte LPCM access unit whose `flags` word packs the channel,
+/// sample-rate, and bit-depth fields (the third/fourth header bytes). The
+/// trailing byte keeps the buffer longer than four bytes so `read_bytes(4)`
+/// succeeds (the bit reader's `end >= len` rule rejects an exact 4-byte read).
+fn lpcm(channel: u16, rate: u16, depth: u16) -> Vec<u8> {
+    let flags = channel.wrapping_shl(12) | rate.wrapping_shl(8) | depth.wrapping_shl(6);
+    let [b2, b3] = flags.to_be_bytes();
+    vec![0x00, 0x00, b2, b3, 0x00]
+}
+
+/// Runs [`scan`] over a packed LPCM header and returns the mutated stream.
+fn run(channel: u16, rate: u16, depth: u16) -> TsAudioStream {
+    let mut s = TsAudioStream::default();
+    s.base.stream_type = TsStreamType::LpcmAudio;
+    let mut b = buf(&lpcm(channel, rate, depth));
+    let mut tag = None;
+    scan(&mut s, &mut b, &mut tag);
+    assert_eq!(tag, None, "LPCM never sets the tag");
+    s
+}
+
+#[test]
+fn channel_assignment_maps_count_and_lfe() {
+    // (channel nibble, expected channel count, expected LFE) — every switch arm
+    // plus a sampling of the default (0/2/12..15 → 0 channels, no LFE).
+    let cases = [
+        (0_u16, 0_i32, 0_i32),
+        (1, 1, 0),
+        (2, 0, 0),
+        (3, 2, 0),
+        (4, 3, 0),
+        (5, 3, 0),
+        (6, 4, 0),
+        (7, 4, 0),
+        (8, 5, 0),
+        (9, 5, 1),
+        (10, 7, 0),
+        (11, 7, 1),
+        (12, 0, 0),
+        (15, 0, 0),
+    ];
+    for (channel, count, lfe) in cases {
+        let s = run(channel, 1, 1);
+        assert_eq!(
+            (s.channel_count, s.lfe),
+            (count, lfe),
+            "channel nibble {channel}"
+        );
+    }
+}
+
+#[test]
+fn bit_depth_code_maps_depth() {
+    assert_eq!(run(3, 1, 0).bit_depth, 0);
+    assert_eq!(run(3, 1, 1).bit_depth, 16);
+    assert_eq!(run(3, 1, 2).bit_depth, 20);
+    assert_eq!(run(3, 1, 3).bit_depth, 24);
+}
+
+#[test]
+fn sample_rate_nibble_maps_rate() {
+    assert_eq!(run(3, 0, 1).sample_rate, 0);
+    assert_eq!(run(3, 1, 1).sample_rate, 48_000);
+    assert_eq!(run(3, 2, 1).sample_rate, 0);
+    assert_eq!(run(3, 4, 1).sample_rate, 96_000);
+    assert_eq!(run(3, 5, 1).sample_rate, 192_000);
+    assert_eq!(run(3, 6, 1).sample_rate, 0);
+}
+
+#[test]
+fn matches_the_expected_lpcm_stream_line() {
+    // 2/0/0, 48 kHz, 16-bit — a real LPCM disc sample (PID 4352).
+    let s = run(3, 1, 1);
+    assert_eq!(s.channel_count, 2);
+    assert_eq!(s.lfe, 0);
+    assert_eq!(s.sample_rate, 48_000);
+    assert_eq!(s.bit_depth, 16);
+    // bit_rate = 48000 * 16 * (2 + 0) = 1_536_000.
+    assert_eq!(s.base.bit_rate, 1_536_000);
+    assert!(!s.base.is_vbr);
+    assert!(s.base.is_initialized);
+    assert_eq!(s.codec_short_name(), "LPCM");
+    assert_eq!(s.codec_name(), "LPCM Audio");
+    assert_eq!(s.description(), "2.0 / 48 kHz /  1536 kbps / 16-bit");
+}
+
+#[test]
+fn bit_rate_folds_lfe_into_the_channel_count() {
+    // 3/2/1 (5 channels + LFE), 48 kHz, 24-bit → 48000 * 24 * (5 + 1).
+    let s = run(9, 1, 3);
+    assert_eq!(
+        (s.channel_count, s.lfe, s.sample_rate, s.bit_depth),
+        (5, 1, 48_000, 24)
+    );
+    assert_eq!(s.base.bit_rate, 6_912_000);
+    // A zero sample rate (reserved nibble) collapses the product to 0.
+    assert_eq!(run(9, 0, 3).base.bit_rate, 0);
+}
+
+#[test]
+fn short_buffer_and_initialized_stream_are_left_untouched() {
+    // Exactly four bytes is too short for `read_bytes(4)` (the `end >= len`
+    // rule) → the stream is untouched.
+    let mut s = TsAudioStream::default();
+    s.base.stream_type = TsStreamType::LpcmAudio;
+    let mut b = buf(&[0x00, 0x00, 0x31, 0x40]);
+    scan(&mut s, &mut b, &mut None);
+    assert!(!s.base.is_initialized);
+    assert_eq!(s.channel_count, 0);
+
+    // An already-initialized stream returns immediately without parsing.
+    let mut s = TsAudioStream::default();
+    s.base.stream_type = TsStreamType::LpcmAudio;
+    s.base.is_initialized = true;
+    let mut b = buf(&lpcm(9, 5, 3));
+    scan(&mut s, &mut b, &mut None);
+    assert_eq!(s.channel_count, 0); // never parsed
+}

@@ -5,6 +5,7 @@
 pub mod bits;
 pub mod bytes;
 pub mod clpi;
+pub mod codec;
 pub mod error;
 pub mod language;
 pub mod mpls;
