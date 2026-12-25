@@ -23,6 +23,13 @@ library/bdtools
 Parts of library/bdtools are adapted from FFmpeg, which is licensed under
 LGPL-2.1-or-later.
 
+library/bdtools/spec/ebml_matroska.xml is an unmodified copy of the EBML Schema
+from the Matroska specification by the IETF CELLAR working group,
+https://github.com/ietf-wg-cellar/matroska-specification (revision 8e85e4a90828),
+licensed under the Creative Commons Attribution 4.0 International License
+(CC BY 4.0), https://creativecommons.org/licenses/by/4.0/. The table in
+library/bdtools/src/matroska/schema/table.rs is generated from it.
+
 Test fixtures
 -------------
 
