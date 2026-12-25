@@ -1,5 +1,6 @@
 //! The command line as clap types.
 
+pub mod bdinfo;
 pub mod extract;
 pub mod identify;
 pub mod info;
@@ -24,13 +25,6 @@ pub const TAGLINE: &str = "Blu-ray toolkit: BDInfo reports, Matroska tools, FFmp
 pub struct Cli {
     /// Never print the banner
     #[arg(long, global = true)]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "read by the first subcommand that opens with the banner"
-        )
-    )]
     pub no_banner: bool,
 
     #[command(subcommand)]
@@ -39,6 +33,8 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Scan a Blu-ray disc and write a BDInfo report
+    Bdinfo(bdinfo::BdinfoArgs),
     /// Print a shell completion script to stdout
     Completions {
         /// The shell to generate the script for

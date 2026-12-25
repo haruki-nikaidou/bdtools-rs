@@ -38,6 +38,7 @@ fn main() -> ExitCode {
     // A subcommand that needs the order of its arguments also takes its own
     // matches, `matches.subcommand_matches("<name>")`, for `ordered::occurrences`.
     match cli.command {
+        Command::Bdinfo(args) => cmd::bdinfo::run(&args, cli.no_banner),
         Command::Completions { shell } => completions(shell),
         Command::Extract(args) => cmd::extract::run(args),
         Command::Identify(args) => cmd::identify::run(args),

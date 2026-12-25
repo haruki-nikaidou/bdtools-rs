@@ -1,5 +1,6 @@
 //! What the subcommands do.
 
+pub mod bdinfo;
 pub mod extract;
 pub mod identify;
 pub mod info;

@@ -48,10 +48,6 @@ pub fn header(caps: &Capabilities) -> String {
 
 /// What a session prints first: the header and a blank line, or nothing when
 /// the banner is declined or stdout is not a terminal.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the bdinfo subcommand")
-)]
 pub fn session_header(caps: &Capabilities, no_banner: bool) -> String {
     if no_banner || !caps.tty {
         String::new()
