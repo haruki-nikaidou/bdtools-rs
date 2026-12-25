@@ -156,3 +156,6 @@ impl PacketWalk {
         self.left = self.left.saturating_sub(2);
     }
 }
+
+#[cfg(test)]
+mod tests;

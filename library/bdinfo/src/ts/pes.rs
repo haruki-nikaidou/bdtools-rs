@@ -256,6 +256,13 @@ impl Demuxer<'_> {
         } else {
             0
         };
+        #[cfg(test)]
+        self.units.push(super::testing::Unit {
+            pid,
+            stored: state.buffer.length(),
+            transferred: state.buffer.transfer_length(),
+            bit_rate,
+        });
         state.tag = None;
         state.buffer.begin_read();
         codec::scan_access_unit(
@@ -287,3 +294,6 @@ impl Demuxer<'_> {
             && (has(TsStreamType::AvcVideo) || !has(TsStreamType::MvcVideo))
     }
 }
+
+#[cfg(test)]
+mod tests;

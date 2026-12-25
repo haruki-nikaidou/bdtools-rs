@@ -164,6 +164,9 @@ struct Demuxer<'a> {
     states: BTreeMap<u16, PidState>,
     /// Earliest and latest decoding time of the video streams, in ticks.
     decode_times: Option<(i64, i64)>,
+    /// The units that were handed to the codec scanners.
+    #[cfg(test)]
+    units: Vec<testing::Unit>,
 }
 
 impl<'a> Demuxer<'a> {
@@ -184,6 +187,8 @@ impl<'a> Demuxer<'a> {
             tables: ProgramTables::new(),
             states: BTreeMap::new(),
             decode_times: None,
+            #[cfg(test)]
+            units: Vec::new(),
         }
     }
 
@@ -354,3 +359,10 @@ pub(crate) const fn round_long(value: f64) -> i64 {
 const fn seconds(ticks: i64) -> f64 {
     ticks as f64 / 90_000.0
 }
+
+#[cfg(test)]
+pub(crate) mod packets;
+#[cfg(test)]
+mod testing;
+#[cfg(test)]
+mod tests;

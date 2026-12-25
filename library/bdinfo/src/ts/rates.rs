@@ -152,3 +152,6 @@ pub(super) fn apply_variable_rates(playlists: &mut [&mut ScanPlaylist]) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

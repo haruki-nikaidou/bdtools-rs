@@ -151,3 +151,6 @@ fn read_chunk(
     chunk.truncate(length);
     Ok(length > 0)
 }
+
+#[cfg(test)]
+mod tests;

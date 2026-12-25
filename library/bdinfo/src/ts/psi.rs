@@ -243,3 +243,6 @@ fn walk_map_table(table: &[u8], length: usize, register: &mut impl FnMut(u8, u16
         entry += 5 + usize::from(descriptors_length);
     }
 }
+
+#[cfg(test)]
+mod tests;
