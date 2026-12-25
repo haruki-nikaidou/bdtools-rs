@@ -3,7 +3,7 @@
 //! Everything above this module reads a disc through [`DiscFs`]. Its paths are
 //! slices of component names that start at the disc root, the directory that
 //! holds `BDMV`. The backends are [`FolderFs`] for an extracted disc or a mounted
-//! one and [`MemFs`] for tests.
+//! one, [`IsoFs`] for an image and [`MemFs`] for tests.
 
 use std::io::{self, Read, Seek};
 use std::path::Path;
@@ -12,12 +12,12 @@ use crate::error::ScanError;
 
 mod folder;
 mod mem;
-#[allow(dead_code, reason = "nothing opens images yet")]
 mod udf;
 mod volume_label;
 
 pub use folder::FolderFs;
 pub use mem::MemFs;
+pub use udf::{IsoFs, IsoReader};
 
 /// A seekable byte stream.
 pub trait ReadSeek: Read + Seek {}
