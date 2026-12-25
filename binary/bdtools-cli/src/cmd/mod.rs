@@ -1,7 +1,9 @@
 //! What the subcommands do.
 
 pub mod extract;
+pub mod identify;
 pub mod info;
+pub mod list;
 pub mod propedit;
 
 use std::process::ExitCode;

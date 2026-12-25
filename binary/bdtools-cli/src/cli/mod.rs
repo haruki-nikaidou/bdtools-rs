@@ -1,7 +1,9 @@
 //! The command line as clap types.
 
 pub mod extract;
+pub mod identify;
 pub mod info;
+pub mod list;
 pub mod propedit;
 
 use clap::{Parser, Subcommand};
@@ -43,8 +45,12 @@ pub enum Command {
     },
     /// Extract parts of a Matroska file into other files
     Extract(extract::ExtractArgs),
+    /// Describe the tracks and other contents of a file
+    Identify(identify::IdentifyArgs),
     /// Print the elements of a Matroska file
     Info(info::InfoArgs),
+    /// List languages, option values or input types
+    List(list::ListArgs),
     /// Edit the headers of a Matroska file in place
     Propedit(Box<propedit::PropeditArgs>),
 }
