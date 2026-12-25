@@ -2,12 +2,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use super::av::{PacketizedSource, TrackPlan};
-use super::file::{open_demuxer, packetizer_options};
+use super::av::{PacketizedSource, track_plan};
+use super::file::open_demuxer;
 use super::{ContainerInfo, MatroskaSource, Source, SourceFrame, SourceTrack, check_selection};
 use crate::av::demux::Demuxer;
-use crate::av::ffi;
 use crate::av::matroska::stream_indices;
+use crate::av::stream_info::AvStreamInfo;
+use crate::av::{PacketReader, ffi};
 use crate::context::Context;
 use crate::ebml::Element;
 use crate::error::Error;
@@ -53,12 +54,20 @@ pub(super) fn open(
     let streams = stream_indices(&Element::master(ids::TRACKS, entries));
     for (track, stream) in tracks.iter_mut().zip(streams) {
         let options = input.track_options(track.tid);
-        if track.supported
-            && (needs_ffmpeg(&track.codec_id, &options)
-                || input.encode_spec(track.tid, track.kind)?.is_some())
-            && let Some(stream) = stream
-        {
-            tids.insert(stream, track.tid);
+        let is_encoded = input.encode_spec(track.tid, track.kind)?.is_some();
+        if track.supported && (is_encoded || needs_ffmpeg(&track.codec_id, &options)) {
+            match stream {
+                Some(stream) => {
+                    tids.insert(stream, track.tid);
+                }
+                None if is_encoded => {
+                    return Err(Error::Unsupported(format!(
+                        "track {} ({}) cannot be encoded",
+                        track.tid, track.codec_label
+                    )));
+                }
+                None => {}
+            }
         }
         if let Some(charset) = options.sub_charset
             && track.codec_id.starts_with("S_TEXT/")
@@ -76,14 +85,24 @@ pub(super) fn open(
     if !tids.is_empty() {
         let reader = open_demuxer(input)?;
         ctx.app.add_libavformat(ffi::libavformat_version());
-        let plan = |tid, _: &_| TrackPlan::Copy(packetizer_options(&input.track_options(tid)));
+        let streams = reader.streams().iter().enumerate();
+        let shapes: HashMap<u64, f64> = streams
+            .filter_map(|(stream, info)| Some((*tids.get(&stream)?, shape(info))))
+            .collect();
+        let plan = |tid, info: &_| track_plan(input, tid, info);
         let source = PacketizedSource::new(reader, &plan, Some(&tids), ctx.langs, reporter)?;
         for changed in source.tracks() {
             let track = tracks.iter_mut().find(|track| track.tid == changed.tid);
             if let Some(track) = track {
                 track.supported = changed.supported;
                 track.codec_id.clone_from(&changed.codec_id);
-                take_codec(&mut track.entry, &changed.entry, track.kind);
+                match input.encode_spec(track.tid, track.kind)? {
+                    Some(_) => {
+                        let shape = shapes.get(&track.tid).copied();
+                        take_encoded(&mut track.entry, &changed.entry, track.kind, shape);
+                    }
+                    None => take_codec(&mut track.entry, &changed.entry, track.kind),
+                }
             }
         }
         av = Some(Reader::new(source));
@@ -111,28 +130,137 @@ fn needs_ffmpeg(codec_id: &str, options: &TrackOptions) -> bool {
 /// Replaces what depends on the frames that FFmpeg delivers. The rest of the native entry has more
 /// than libavformat keeps.
 fn take_codec(entry: &mut Element, changed: &Element, kind: TrackKind) {
-    let replace = |entry: &mut Element, changed: &Element, id: ElementId| match changed.find(id) {
-        Some(element) => entry.set(element.clone()),
-        None => entry.remove_all(id),
+    let codec = [ids::CODEC_ID, ids::CODEC_PRIVATE, ids::CODEC_DELAY];
+    replace(entry, changed, &codec);
+    if kind == TrackKind::Audio {
+        replace_in(
+            entry,
+            changed,
+            ids::AUDIO,
+            &[
+                ids::SAMPLING_FREQUENCY,
+                ids::OUTPUT_SAMPLING_FREQUENCY,
+                ids::CHANNELS,
+            ],
+        );
+    }
+}
+
+/// Replaces everything that describes the coded frames. What is known about the content stays, such
+/// as the stereo mode or the projection.
+///
+/// `shape` is the aspect ratio that libavformat found for the native track.
+fn take_encoded(entry: &mut Element, changed: &Element, kind: TrackKind, shape: Option<f64>) {
+    replace(
+        entry,
+        changed,
+        &[
+            ids::CODEC_ID,
+            ids::CODEC_PRIVATE,
+            ids::CODEC_NAME,
+            ids::CODEC_DELAY,
+            ids::SEEK_PRE_ROLL,
+            ids::DEFAULT_DURATION,
+            ids::DEFAULT_DECODED_FIELD_DURATION,
+            ids::MAX_BLOCK_ADDITION_ID,
+            ids::BLOCK_ADDITION_MAPPING,
+        ],
+    );
+    match kind {
+        TrackKind::Video => {
+            let old_size = track::pixel_dimensions(entry);
+            let old_display = track::display_dimensions(entry);
+            let display = [ids::DISPLAY_WIDTH, ids::DISPLAY_HEIGHT, ids::DISPLAY_UNIT];
+            // A display size that says nothing new must not stay when the pixels change.
+            let mut plain = entry.clone();
+            let video = plain.master_mut(&[ids::VIDEO]);
+            display.iter().for_each(|&id| video.remove_all(id));
+            if track::display_dimensions(&plain) == old_display {
+                *entry = plain;
+            }
+            let coded = [
+                ids::PIXEL_WIDTH,
+                ids::PIXEL_HEIGHT,
+                ids::FLAG_INTERLACED,
+                ids::FIELD_ORDER,
+                ids::COLOUR,
+                ids::ALPHA_MODE,
+            ];
+            replace_in(entry, changed, ids::VIDEO, &coded);
+            if old_size != track::pixel_dimensions(entry) {
+                // The numbers of pixels to hide are those of the old size.
+                let cropping = [
+                    ids::PIXEL_CROP_LEFT,
+                    ids::PIXEL_CROP_TOP,
+                    ids::PIXEL_CROP_RIGHT,
+                    ids::PIXEL_CROP_BOTTOM,
+                ];
+                replace_in(entry, changed, ids::VIDEO, &cropping);
+            }
+            // Libavformat has another opinion about the shape of cropped and of stereoscopic
+            // video, so its result counts only when a filter has changed the shape.
+            let new_shape = track::display_dimensions(changed).map(ratio);
+            if !shape.zip(new_shape).is_some_and(is_same_shape) {
+                replace_in(entry, changed, ids::VIDEO, &display);
+            } else if let Some(old) = old_display
+                && let Some(new) = track::display_dimensions(entry)
+                && !is_same_shape((ratio(old), ratio(new)))
+            {
+                // The shape was that of the pixels, whose numbers have changed.
+                let video = entry.master_mut(&[ids::VIDEO]);
+                video.set(Element::uint(ids::DISPLAY_WIDTH, old.0));
+                video.set(Element::uint(ids::DISPLAY_HEIGHT, old.1));
+            }
+        }
+        TrackKind::Audio => replace_in(
+            entry,
+            changed,
+            ids::AUDIO,
+            &[
+                ids::SAMPLING_FREQUENCY,
+                ids::OUTPUT_SAMPLING_FREQUENCY,
+                ids::CHANNELS,
+                ids::BIT_DEPTH,
+            ],
+        ),
+        TrackKind::Subtitle | TrackKind::Button => {}
+    }
+}
+
+/// The aspect ratio of the displayed pictures.
+fn shape(info: &AvStreamInfo) -> f64 {
+    let (num, den) = match info.sar {
+        (num @ 1.., den @ 1..) => (num, den),
+        _ => (1, 1),
     };
-    for id in [ids::CODEC_ID, ids::CODEC_PRIVATE, ids::CODEC_DELAY] {
-        replace(entry, changed, id);
-    }
-    if kind != TrackKind::Audio {
-        return;
-    }
-    let mut audio = entry.find(ids::AUDIO).cloned();
-    if let (Some(audio), Some(changed)) = (&mut audio, changed.find(ids::AUDIO)) {
-        for id in [
-            ids::SAMPLING_FREQUENCY,
-            ids::OUTPUT_SAMPLING_FREQUENCY,
-            ids::CHANNELS,
-        ] {
-            replace(audio, changed, id);
+    f64::from(info.width) * f64::from(num) / (f64::from(info.height) * f64::from(den))
+}
+
+fn ratio((width, height): (u64, u64)) -> f64 {
+    width as f64 / height as f64
+}
+
+/// Whether two aspect ratios are the same apart from rounding.
+fn is_same_shape((one, other): (f64, f64)) -> bool {
+    (one / other - 1.0).abs() < 0.01
+}
+
+/// Takes these children from `changed`, or removes them when it does not have them.
+fn replace(element: &mut Element, changed: &Element, children: &[ElementId]) {
+    for &id in children {
+        element.remove_all(id);
+        for child in changed.find_all(id) {
+            element.children_mut().push(child.clone());
         }
     }
-    if let Some(audio) = audio {
-        entry.set(audio);
+}
+
+/// Like [`replace`], but inside of the child `master`.
+fn replace_in(entry: &mut Element, changed: &Element, master: ElementId, children: &[ElementId]) {
+    let mut own = entry.children_mut().iter_mut();
+    let own = own.find(|element| element.id == master);
+    if let (Some(own), Some(changed)) = (own, changed.find(master)) {
+        replace(own, changed, children);
     }
 }
 
@@ -217,6 +345,10 @@ impl Source for MatroskaAvSource {
             Some(av) if av.is_read => native.min(av.source.position()),
             _ => native,
         }
+    }
+
+    fn encoded_frames(&self) -> Option<u64> {
+        self.av.as_ref()?.source.encoded_frames()
     }
 
     fn take_warnings(&mut self) -> Vec<String> {

@@ -1,6 +1,12 @@
-//! Inputs that FFmpeg demuxes. Its packets become Matroska frames without being decoded.
+//! Inputs that FFmpeg demuxes. Its packets become Matroska frames, either as they are or after they
+//! were encoded again.
 
-use std::collections::{BTreeMap, VecDeque};
+mod encoded;
+mod queue;
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeMap;
 
 use ffmpeg_next::format::stream::Disposition;
 use ffmpeg_next::{Packet, media};
@@ -18,8 +24,11 @@ use crate::error::Error;
 use crate::lang::{self, Language, Normalize, Tables};
 use crate::matroska::schema::{ElementId, ids};
 use crate::matroska::track::{self, TrackKind};
+use crate::mux::options::{EncodeSpec, InputSpec, TrackOptions};
 use crate::packetizer::{self, AvPacket, Packetizer, PacketizerOptions};
 use crate::report::Reporter;
+use encoded::EncodedStream;
+use queue::FrameQueue;
 
 /// How much is read at most to complete the TrackEntries: a time in nanoseconds and a size.
 const MAX_PRIMING_TIME: i64 = 20_000_000_000;
@@ -29,6 +38,29 @@ const MAX_PRIMING_SIZE: usize = 64 << 20;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrackPlan {
     Copy(PacketizerOptions),
+    Encode(EncodeSpec),
+}
+
+/// What the options of an input say about a track. This is the usual `plan` for
+/// [`PacketizedSource::new`]; an error means that the options do not fit the track.
+pub fn track_plan(input: &InputSpec, tid: u64, info: &AvStreamInfo) -> Result<TrackPlan, Error> {
+    let kind = kind_of(info.medium).expect("only streams with a kind become tracks");
+    Ok(match input.encode_spec(tid, kind)? {
+        Some(spec) => TrackPlan::Encode(spec),
+        None => TrackPlan::Copy(packetizer_options(&input.track_options(tid))),
+    })
+}
+
+/// The options that the packetizers carry out.
+fn packetizer_options(options: &TrackOptions) -> PacketizerOptions {
+    PacketizerOptions {
+        reduce_to_core: options.reduce_to_core,
+        remove_dialnorm: options.remove_dialog_normalization_gain,
+        aac_is_sbr: options.aac_is_sbr,
+        fix_timing: options.fix_bitstream_timing_information == Some(true),
+        default_duration: options.default_duration,
+        fourcc: options.fourcc,
+    }
 }
 
 /// Turns the packets of a [`PacketReader`] into frames.
@@ -42,7 +74,7 @@ pub struct PacketizedSource<R> {
     feeds: Vec<Option<TrackFeed>>,
     /// By stream.
     routes: Vec<Route>,
-    queue: VecDeque<SourceFrame>,
+    queue: FrameQueue,
     finished: bool,
 }
 
@@ -54,16 +86,27 @@ enum Route {
     Enhancement(usize),
 }
 
-/// The way of the packets of a track.
+/// What happens to the packets of a track.
 struct TrackFeed {
     tid: u64,
-    stream: FilteredStream,
-    enhancement: Option<FilteredStream>,
-    packetizer: Box<dyn Packetizer>,
-    /// Packets that a filter or the packetizer refused.
+    way: Way,
+    /// Packets that a decoder, a filter or the packetizer refused.
     damaged: u64,
     /// Packets of the enhancement layer without a frame; known at the end.
     unmatched: u64,
+    /// Frames that had no place in an encoded track; known at the end.
+    dropped: u64,
+}
+
+enum Way {
+    Copy(CopiedStream),
+    Encode(Box<EncodedStream>),
+}
+
+struct CopiedStream {
+    base: FilteredStream,
+    enhancement: Option<FilteredStream>,
+    packetizer: Box<dyn Packetizer>,
 }
 
 struct FilteredStream {
@@ -74,29 +117,30 @@ struct FilteredStream {
 impl<R: PacketReader> PacketizedSource<R> {
     /// Prepares all tracks. This reads the first packets when they are needed to describe a track.
     ///
-    /// `plan` is asked for each track with its ID. `tids` gives the ID of each stream by its
-    /// position in [`PacketReader::streams`], and other streams are ignored; libavformat does not
-    /// tell the TrackNumber of a Matroska file, so the ID of the stream would not do. A stream that
-    /// cannot become a track is reported and is there as an unsupported track.
+    /// `plan` is asked for each track with its ID; see [`track_plan`]. `tids` gives the ID of each
+    /// stream by its position in [`PacketReader::streams`], and other streams are ignored;
+    /// libavformat does not tell the TrackNumber of a Matroska file, so the ID of the stream would
+    /// not do. A stream that cannot become a track is reported and is there as an unsupported
+    /// track.
     pub fn new(
         reader: R,
-        plan: &dyn Fn(u64, &AvStreamInfo) -> TrackPlan,
+        plan: &dyn Fn(u64, &AvStreamInfo) -> Result<TrackPlan, Error>,
         tids: Option<&BTreeMap<usize, u64>>,
         langs: &Tables,
         reporter: &mut dyn Reporter,
     ) -> Result<Self, Error> {
         let pair = reader.enhancement_pair();
-        let mut routes = routes(reader.streams(), pair, tids);
+        let routes = routes(reader.streams(), pair, tids);
         let mut source = Self {
             tracks: Vec::new(),
             feeds: Vec::new(),
             routes: Vec::new(),
-            queue: VecDeque::new(),
+            queue: FrameQueue::default(),
             finished: false,
             reader,
         };
         let explicit_default = kinds_with_default(source.reader.streams());
-        for (stream, route) in routes.iter_mut().enumerate() {
+        for (stream, route) in routes.iter().enumerate() {
             let Route::Track(place) = *route else {
                 continue;
             };
@@ -104,13 +148,25 @@ impl<R: PacketReader> PacketizedSource<R> {
             let tid = tids.map_or(place as u64, |tids| tids[&stream]);
             let has_default = explicit_default.contains(&info.medium);
             let mut track = describe(tid, info, has_default, langs);
-            let feed = match plan(tid, info) {
+            let enhancement = pair.filter(|&(base, _)| base == stream);
+            let enhancement = enhancement.map(|(_, enhancement)| enhancement);
+            let way = match plan(tid, info)? {
                 TrackPlan::Copy(options) => {
-                    let enhancement = pair.filter(|&(base, _)| base == stream);
-                    let enhancement = enhancement.map(|(_, enhancement)| enhancement);
-                    TrackFeed::copy(tid, &source.reader, stream, enhancement, &options)
+                    CopiedStream::new(&source.reader, stream, enhancement, &options).map(Way::Copy)
+                }
+                TrackPlan::Encode(spec) => {
+                    if enhancement.is_some() {
+                        reporter.warn(&format!(
+                            "track {tid}: the Dolby Vision enhancement layer is left out, because \
+                             the video is encoded"
+                        ));
+                    }
+                    let parameters = source.reader.parameters(stream);
+                    EncodedStream::new(parameters, info, &spec)
+                        .map(|stream| Way::Encode(Box::new(stream)))
                 }
             };
+            let feed = way.map(|way| TrackFeed::new(tid, way));
             match feed {
                 Ok(feed) => {
                     track.supported = true;
@@ -125,6 +181,9 @@ impl<R: PacketReader> PacketizedSource<R> {
             source.tracks.push(track);
         }
         source.routes = routes;
+        let feeds = source.feeds.iter().flatten();
+        let encoded = feeds.filter(|feed| matches!(feed.way, Way::Encode(_)));
+        source.queue = FrameQueue::new(encoded.map(|feed| feed.tid));
         source.prime()?;
         source.complete_tracks(reporter);
         Ok(source)
@@ -134,10 +193,10 @@ impl<R: PacketReader> PacketizedSource<R> {
     fn prime(&mut self) -> Result<(), Error> {
         let mut size = 0;
         let mut first = None;
-        let has_entry = |feed: &TrackFeed| feed.packetizer.entry().is_some();
+        let has_entry = |feed: &TrackFeed| feed.entry().is_some();
         while !self.finished && !self.feeds.iter().flatten().all(has_entry) {
             let Some((stream, packet)) = self.reader.next()? else {
-                self.finish();
+                self.finish()?;
                 break;
             };
             size += packet.size();
@@ -158,8 +217,10 @@ impl<R: PacketReader> PacketizedSource<R> {
             let Some(ready) = feed else {
                 continue;
             };
-            ready.packetizer.codec_id().clone_into(&mut track.codec_id);
-            match ready.packetizer.entry() {
+            if let Some(packetizer) = ready.packetizer() {
+                packetizer.codec_id().clone_into(&mut track.codec_id);
+            }
+            match ready.entry() {
                 Some(entry) => track.entry = entry,
                 None => {
                     reporter.warn(&format!(
@@ -168,7 +229,7 @@ impl<R: PacketReader> PacketizedSource<R> {
                     ));
                     track.supported = false;
                     *feed = None;
-                    self.queue.retain(|frame| frame.tid != track.tid);
+                    self.queue.retain(|tid| tid != track.tid);
                 }
             }
             add_media_properties(track);
@@ -185,32 +246,17 @@ impl<R: PacketReader> PacketizedSource<R> {
         let Some(feed) = &mut self.feeds[place] else {
             return Ok(());
         };
-        let packetizer = &mut feed.packetizer;
-        let result = match &mut feed.enhancement {
-            Some(stream) if is_enhancement => stream.push(Some(packet), 0, &mut |packet| {
-                packetizer.push_enhancement(packet)
-            }),
-            _ => feed
-                .stream
-                .push(Some(packet), 0, &mut |packet| packetizer.push(packet)),
-        };
-        feed.take_frames(&mut self.queue);
-        match result {
-            // A broken packet does not make the rest of the file unreadable.
-            Err(Error::Av(_) | Error::Invalid(_)) => feed.damaged += 1,
-            result => result?,
-        }
-        Ok(())
+        feed.push(packet, is_enhancement, &mut self.queue)
     }
 
     /// Collects the frames that waited for other packets.
-    fn finish(&mut self) {
+    fn finish(&mut self) -> Result<(), Error> {
         self.finished = true;
         for feed in self.feeds.iter_mut().flatten() {
-            feed.finish();
-            feed.take_frames(&mut self.queue);
-            feed.unmatched = feed.packetizer.unmatched_enhancements();
+            feed.finish(&mut self.queue)?;
         }
+        self.queue.finish();
+        Ok(())
     }
 }
 
@@ -230,13 +276,13 @@ impl<R: PacketReader> Source for PacketizedSource<R> {
                 *feed = None;
             }
         }
-        self.queue.retain(|frame| tids.contains(&frame.tid));
+        self.queue.retain(|tid| tids.contains(&tid));
         Ok(())
     }
 
     fn read(&mut self) -> Result<Option<SourceFrame>, Error> {
         loop {
-            if let Some(frame) = self.queue.pop_front() {
+            if let Some(frame) = self.queue.pop() {
                 return Ok(Some(frame));
             }
             if self.finished {
@@ -244,13 +290,22 @@ impl<R: PacketReader> Source for PacketizedSource<R> {
             }
             match self.reader.next()? {
                 Some((stream, packet)) => self.push(stream, &packet)?,
-                None => self.finish(),
+                None => self.finish()?,
             }
         }
     }
 
     fn position(&self) -> (u64, u64) {
         self.reader.position()
+    }
+
+    fn encoded_frames(&self) -> Option<u64> {
+        let feeds = self.tracks.iter().zip(&self.feeds);
+        let mut videos = feeds.filter(|(track, _)| track.kind == TrackKind::Video);
+        videos.find_map(|(_, feed)| match &feed.as_ref()?.way {
+            Way::Copy(_) => None,
+            Way::Encode(stream) => Some(stream.transcoder().encoded_frames()),
+        })
     }
 
     fn take_warnings(&mut self) -> Vec<String> {
@@ -271,15 +326,112 @@ impl<R: PacketReader> Source for PacketizedSource<R> {
                     feed.tid
                 ));
             }
+            let count = std::mem::take(&mut feed.dropped);
+            if count > 0 {
+                warnings.push(format!(
+                    "track {}: {count} frame(s) that do not come after the one before were left \
+                     out",
+                    feed.tid
+                ));
+            }
         }
         warnings
     }
 }
 
 impl TrackFeed {
+    fn new(tid: u64, way: Way) -> Self {
+        Self {
+            tid,
+            way,
+            damaged: 0,
+            unmatched: 0,
+            dropped: 0,
+        }
+    }
+
+    fn packetizer(&self) -> Option<&dyn Packetizer> {
+        match &self.way {
+            Way::Copy(stream) => Some(&*stream.packetizer),
+            Way::Encode(stream) => stream.packetizer(),
+        }
+    }
+
+    /// The TrackEntry, once it is known.
+    fn entry(&self) -> Option<Element> {
+        self.packetizer()?.entry()
+    }
+
+    fn push(
+        &mut self,
+        packet: &Packet,
+        is_enhancement: bool,
+        queue: &mut FrameQueue,
+    ) -> Result<(), Error> {
+        let tid = self.tid;
+        let mut out = |(sort_ts, frame)| {
+            queue.push(SourceFrame {
+                tid,
+                sort_ts,
+                frame,
+            });
+        };
+        match &mut self.way {
+            // The enhancement layer does not fit another picture.
+            Way::Encode(_) if is_enhancement => Ok(()),
+            Way::Encode(stream) => stream
+                .push(Some(packet), &mut out)
+                .map_err(|err| encoding_error(tid, &err)),
+            Way::Copy(stream) => {
+                let result = stream.push(packet, is_enhancement);
+                std::iter::from_fn(|| stream.packetizer.pop()).for_each(out);
+                match result {
+                    // A broken packet does not make the rest of the file unreadable.
+                    Err(Error::Av(_) | Error::Invalid(_)) => {
+                        self.damaged += 1;
+                        Ok(())
+                    }
+                    result => result,
+                }
+            }
+        }
+    }
+
+    /// Ends the streams and collects the last frames.
+    fn finish(&mut self, queue: &mut FrameQueue) -> Result<(), Error> {
+        let tid = self.tid;
+        let mut out = |(sort_ts, frame)| {
+            queue.push(SourceFrame {
+                tid,
+                sort_ts,
+                frame,
+            });
+        };
+        match &mut self.way {
+            Way::Encode(stream) => {
+                let result = stream.push(None, &mut out);
+                self.damaged += stream.transcoder().damaged();
+                self.dropped += stream.transcoder().dropped_frames();
+                result.map_err(|err| encoding_error(tid, &err))
+            }
+            Way::Copy(stream) => {
+                self.damaged += stream.finish();
+                std::iter::from_fn(|| stream.packetizer.pop()).for_each(out);
+                self.unmatched = stream.packetizer.unmatched_enhancements();
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Unlike a broken packet, a broken encoder ends the work.
+fn encoding_error(tid: u64, err: &Error) -> Error {
+    Error::Encode(format!("track {tid}: {err}"))
+}
+
+impl CopiedStream {
     /// Prepares a track whose packets are copied. The numbers are streams of the reader.
-    fn copy(
-        tid: u64,
+    fn new(
         reader: &impl PacketReader,
         stream: usize,
         enhancement: Option<usize>,
@@ -287,7 +439,7 @@ impl TrackFeed {
     ) -> Result<Self, Error> {
         // This also refuses the stream before a filter sees parameters that make no sense.
         packetizer::create(&reader.streams()[stream], options)?;
-        let (stream, info) = FilteredStream::new(reader, stream, options)?;
+        let (base, info) = FilteredStream::new(reader, stream, options)?;
         let mut packetizer = packetizer::create(&info, options)?;
         let mut filtered_enhancement = None;
         if let Some(enhancement) = enhancement {
@@ -296,37 +448,36 @@ impl TrackFeed {
             filtered_enhancement = Some(stream);
         }
         Ok(Self {
-            tid,
-            stream,
+            base,
             enhancement: filtered_enhancement,
             packetizer,
-            damaged: 0,
-            unmatched: 0,
         })
     }
 
-    /// Sends the end of the streams.
-    fn finish(&mut self) {
+    fn push(&mut self, packet: &Packet, is_enhancement: bool) -> Result<(), Error> {
+        let packetizer = &mut self.packetizer;
+        match &mut self.enhancement {
+            Some(stream) if is_enhancement => stream.push(Some(packet), 0, &mut |packet| {
+                packetizer.push_enhancement(packet)
+            }),
+            _ => self
+                .base
+                .push(Some(packet), 0, &mut |packet| packetizer.push(packet)),
+        }
+    }
+
+    /// Sends the end of the streams and returns the number of errors.
+    fn finish(&mut self) -> u64 {
         let packetizer = &mut self.packetizer;
         let mut results = vec![
-            self.stream
+            self.base
                 .push(None, 0, &mut |packet| packetizer.push(packet)),
         ];
         if let Some(stream) = &mut self.enhancement {
             results.push(stream.push(None, 0, &mut |packet| packetizer.push_enhancement(packet)));
         }
         results.push(packetizer.flush());
-        self.damaged += results.iter().filter(|result| result.is_err()).count() as u64;
-    }
-
-    fn take_frames(&mut self, queue: &mut VecDeque<SourceFrame>) {
-        while let Some((sort_ts, frame)) = self.packetizer.pop() {
-            queue.push_back(SourceFrame {
-                tid: self.tid,
-                sort_ts,
-                frame,
-            });
-        }
+        results.iter().filter(|result| result.is_err()).count() as u64
     }
 }
 
@@ -539,6 +690,3 @@ fn add_media_properties(track: &mut SourceTrack) {
     push_property(out, "display_dimensions", display);
     push_property(out, "audio_bits_per_sample", track::bit_depth(entry));
 }
-
-#[cfg(test)]
-mod tests;

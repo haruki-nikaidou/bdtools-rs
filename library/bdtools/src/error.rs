@@ -24,6 +24,9 @@ pub enum Error {
     /// An FFmpeg library call failed.
     #[error("FFmpeg: {0}")]
     Av(String),
+    /// A track could not be encoded to its end.
+    #[error("encoding failed: {0}")]
+    Encode(String),
     /// The caller cancelled the operation.
     #[error("cancelled")]
     Cancelled,

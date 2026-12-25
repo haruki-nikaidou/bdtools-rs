@@ -5,15 +5,19 @@ mod remux;
 
 use std::path::{Path, PathBuf};
 
+use bdtools::av::encode::find_encoder;
 use bdtools::av::ffi;
 use bdtools::av::io::{AvInput, open};
 use bdtools::error::Error;
 use bdtools::matroska::schema::ids;
 use bdtools::matroska::track;
-use bdtools::mux::options::EncodeSpec;
-use bdtools::packetizer::PacketizerOptions;
+use bdtools::mux::options::{
+    CodecChoice, EncodeOptions, EncodeSpec, InputSpec, MergeJob, TrackOptions, TrackSel,
+};
+use bdtools::source::av::TrackPlan;
 use bdtools::source::transcode::Transcoder;
 use common::OUT;
+use ffmpeg_next::media;
 use serde_json::Value;
 
 fn spec(encoder: &str, options: &[(&str, &str)]) -> EncodeSpec {
@@ -27,14 +31,55 @@ fn spec(encoder: &str, options: &[(&str, &str)]) -> EncodeSpec {
     }
 }
 
+/// Muxes a file with the specs for the tracks with these IDs and returns the warnings.
+fn transcode(input: &Path, output: &Path, specs: &[(u64, EncodeSpec)]) -> Vec<String> {
+    let options = |spec: &EncodeSpec| {
+        let choice = Some(CodecChoice::Encoder(spec.encoder.clone()));
+        let base = EncodeOptions {
+            options: spec.options.clone(),
+            bit_rate: spec.bit_rate,
+            pix_fmt: spec.pix_fmt.clone(),
+            ..EncodeOptions::default()
+        };
+        let encode = match find_encoder(&spec.encoder, media::Type::Video) {
+            Ok(_) => EncodeOptions {
+                video_codec: choice,
+                video_filter: spec.filter.clone(),
+                ..base
+            },
+            Err(_) => EncodeOptions {
+                audio_codec: choice,
+                audio_filter: spec.filter.clone(),
+                ..base
+            },
+        };
+        TrackOptions {
+            encode,
+            ..TrackOptions::default()
+        }
+    };
+    let specs = specs.iter();
+    let job = MergeJob {
+        output: output.to_owned(),
+        inputs: vec![InputSpec {
+            paths: vec![input.to_owned()],
+            tracks: specs
+                .map(|(tid, spec)| (TrackSel::Id(*tid), options(spec)))
+                .collect(),
+            ..InputSpec::default()
+        }],
+        ..MergeJob::default()
+    };
+    remux::remux_job(&job).unwrap()
+}
+
 /// An encoded file that is removed at the end of the test.
 struct Encoded(PathBuf);
 
 impl Encoded {
-    fn new(input: &Path, name: &str, specs: &[(usize, EncodeSpec)]) -> Self {
+    fn new(input: &Path, name: &str, specs: &[(u64, EncodeSpec)]) -> Self {
         let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("transcode-{name}.mkv"));
-        let opts = PacketizerOptions::default();
-        remux::transcode::transcode(input, &path, &opts, specs).unwrap();
+        assert_eq!(transcode(input, &path, specs), Vec::<String>::new());
         let errors = common::stderr(
             "ffmpeg",
             &[
@@ -451,12 +496,17 @@ fn a_change_of_the_format_is_converted() {
     // A fixed frame size, which must also hold at the change.
     let specs = [(0, video), (1, spec("aac", &[]))];
     let path = source.with_extension("mkv");
-    remux::transcode::transcode(&source, &path, &PacketizerOptions::default(), &specs).unwrap();
+    let warnings = transcode(&source, &path, &specs);
     // One format all over: the one that probing finds.
     let (before, after) = (probe(&source, "v:0"), probe(&path, "v:0"));
     assert_eq!(after["width"], before["width"]);
     assert_eq!(after["height"], before["height"]);
-    assert_eq!(after["nb_read_frames"], before["nb_read_frames"]);
+    // The packet where the parts meet is damaged, and the audio of the parts overlaps.
+    let missing = number(&before["nb_read_frames"]) - number(&after["nb_read_frames"]);
+    assert!((0.0..=1.0).contains(&missing), "{missing}");
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[0].contains("1 corrupt packet"), "{warnings:?}");
+    assert!(warnings[1].contains("track 1: "), "{warnings:?}");
     let channels = &probe(&source, "a:0")["channels"];
     assert_eq!(&probe(&path, "a:0")["channels"], channels);
     let args = [
@@ -486,7 +536,7 @@ fn setup_error(stream: usize, spec: &EncodeSpec) -> String {
     let input = open(AvInput::Path(common::ref_mkv()), None, &[]).unwrap();
     let stream = input.stream(stream).unwrap();
     let (parameters, info) = (stream.parameters().clone(), ffi::stream_info(&stream));
-    match Transcoder::new(parameters, &info, spec, Some(2)) {
+    match Transcoder::new(parameters, &info, spec) {
         Err(Error::Invalid(message)) => message,
         Err(other) => panic!("{spec:?}: {other:?}"),
         Ok(_) => panic!("{spec:?} was accepted"),
@@ -541,4 +591,30 @@ fn mistakes_are_found_before_anything_is_encoded() {
         let message = setup_error(stream, &spec);
         assert!(message.contains(expected), "{message}");
     }
+}
+
+#[test]
+fn an_encoded_base_layer_has_no_enhancement() {
+    #[rustfmt::skip]
+    let args = [
+        "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24:duration=1",
+        "-c:v", "libx265", "-x265-params", "log-level=error", OUT,
+    ];
+    let source = common::media("layer.ts", "ffmpeg", &args);
+    let output = Path::new(env!("CARGO_TARGET_TMPDIR")).join("transcode-layers.mkv");
+    let x264 = spec("libx264", &[("preset", "ultrafast")]);
+    let plan = TrackPlan::Encode(x264);
+    let warnings = remux::remux_layers(&source, &source, &output, |_| {}, &plan).unwrap();
+    let [warning] = &warnings[..] else {
+        panic!("{warnings:?}");
+    };
+    assert!(
+        warning.contains("enhancement layer is left out"),
+        "{warning}"
+    );
+    let tracks = remux::read_tracks(&output);
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(track::codec_id(&tracks[0].entry), "V_MPEG4/ISO/AVC");
+    assert_eq!(tracks[0].frames.len(), frame_times(&source, "v:0").len());
+    std::fs::remove_file(output).unwrap();
 }

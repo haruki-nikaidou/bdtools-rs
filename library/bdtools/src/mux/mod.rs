@@ -108,6 +108,10 @@ impl Reporter for Monitor<'_> {
     fn progress(&mut self, done: u64, total: u64) {
         self.reporter.progress(done, total);
     }
+
+    fn encoded_frames(&mut self, count: u64) {
+        self.reporter.encoded_frames(count);
+    }
 }
 
 /// Refuses jobs that cannot work, before anything is opened.
@@ -408,6 +412,7 @@ fn open(
     spec.file
         .default_language
         .clone_from(&global.default_language);
+    spec.file.threads = global.threads;
     let source = source::open(&spec, OpenPurpose::Mux, ctx, reporter)?;
     let names: Vec<String> = spec
         .paths
@@ -512,6 +517,9 @@ fn run(
                 split_frame(splitter, &mut waiting, &mut outputs, next, ctx, monitor)?;
             }
             None => outputs.write(next.frame, monitor)?,
+        }
+        if let Some(count) = frames.encoded_frames() {
+            monitor.encoded_frames(count);
         }
         let (done, total) = frames.position();
         monitor.progress(done, total);

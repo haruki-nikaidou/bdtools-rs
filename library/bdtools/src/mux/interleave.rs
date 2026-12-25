@@ -123,6 +123,15 @@ impl Interleaver {
         self.pending[chain].is_none()
     }
 
+    /// The number of pictures that were encoded for the first chain with a video track that is
+    /// encoded.
+    pub fn encoded_frames(&self) -> Option<u64> {
+        self.chains.iter().find_map(|chain| {
+            let counts = chain.links.iter().map(|link| link.source.encoded_frames());
+            counts.flatten().reduce(|sum, count| sum + count)
+        })
+    }
+
     /// The bytes that were read and the size of all inputs.
     pub fn position(&self) -> (u64, u64) {
         let links = self.chains.iter().flat_map(|chain| &chain.links);
@@ -201,7 +210,8 @@ impl Link {
             }
             let next = match next {
                 Ok(next) => next,
-                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                // Unlike a damaged input, this does not get better by keeping what is there.
+                Err(err @ (Error::Cancelled | Error::Encode(_))) => return Err(err),
                 Err(err) => {
                     reporter.warn(&format!(
                         "{}: the rest of the file is left out: {err}",

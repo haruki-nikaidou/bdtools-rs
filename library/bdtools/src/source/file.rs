@@ -3,15 +3,15 @@
 use std::borrow::Cow;
 use std::io::{Cursor, Read};
 
-use super::av::{PacketizedSource, TrackPlan};
+use super::av::{PacketizedSource, track_plan};
 use super::{Source, open_reader};
 use crate::av::demux::{Demuxer, FRAME_RATE};
 use crate::av::io::{AvInput, PROBE_RANGE_PERCENTAGE};
 use crate::av::{self, PacketReader, ffi};
 use crate::context::Context;
 use crate::error::Error;
-use crate::mux::options::{FileOptions, InputSpec, TrackOptions};
-use crate::packetizer::{PacketizerOptions, frame_rate_of};
+use crate::mux::options::{FileOptions, InputSpec};
+use crate::packetizer::frame_rate_of;
 use crate::report::Reporter;
 use crate::text;
 
@@ -50,7 +50,7 @@ pub(crate) fn packetized(
     reporter: &mut dyn Reporter,
 ) -> Result<Box<dyn Source>, Error> {
     ctx.app.add_libavformat(ffi::libavformat_version());
-    let plan = |tid, _: &_| TrackPlan::Copy(packetizer_options(&input.track_options(tid)));
+    let plan = |tid, info: &_| track_plan(input, tid, info);
     let source = PacketizedSource::new(reader, &plan, None, ctx.langs, reporter)?;
     Ok(Box::new(source))
 }
@@ -131,16 +131,4 @@ fn recoded_text(input: &InputSpec, reporter: &mut dyn Reporter) -> Result<Option
         Cow::Borrowed(text) => text.to_owned(),
         Cow::Owned(text) => text,
     }))
-}
-
-/// The options that the packetizers carry out.
-pub(super) fn packetizer_options(options: &TrackOptions) -> PacketizerOptions {
-    PacketizerOptions {
-        reduce_to_core: options.reduce_to_core,
-        remove_dialnorm: options.remove_dialog_normalization_gain,
-        aac_is_sbr: options.aac_is_sbr,
-        fix_timing: options.fix_bitstream_timing_information == Some(true),
-        default_duration: options.default_duration,
-        fourcc: options.fourcc,
-    }
 }

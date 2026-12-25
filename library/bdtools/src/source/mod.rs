@@ -117,6 +117,12 @@ pub trait Source {
         Vec::new()
     }
 
+    /// The number of pictures that were encoded so far for the first video track that is encoded;
+    /// `None` when there is none.
+    fn encoded_frames(&self) -> Option<u64> {
+        None
+    }
+
     /// A table of what can be chosen, for an input that offers a choice instead of tracks.
     fn listing(&self) -> Option<&str> {
         None
@@ -148,17 +154,22 @@ pub fn open(
     ctx: &mut Context,
     reporter: &mut dyn Reporter,
 ) -> Result<Box<dyn Source>, Error> {
-    match detect(input)? {
-        InputKind::Bluray(path) => bluray::open(path, input, purpose, ctx, reporter),
+    let source = match detect(input)? {
+        InputKind::Bluray(path) => bluray::open(path, input, purpose, ctx, reporter)?,
         InputKind::Matroska => {
             let source = MatroskaSource::open(open_reader(input)?, purpose, ctx, reporter)?;
             match input.ffmpeg_only_flag() {
-                Some(_) => matroska_av::open(source, input, ctx, reporter),
-                None => Ok(Box::new(source)),
+                Some(_) => matroska_av::open(source, input, ctx, reporter)?,
+                None => Box::new(source),
             }
         }
-        InputKind::Av => file::open(input, ctx, reporter),
+        InputKind::Av => file::open(input, ctx, reporter)?,
+    };
+    // Options that do not fit are refused even when nothing is encoded.
+    for track in source.tracks() {
+        input.encode_spec(track.tid, track.kind)?;
     }
+    Ok(source)
 }
 
 /// Refuses track IDs that a source does not have or cannot read.

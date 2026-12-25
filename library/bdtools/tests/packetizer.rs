@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use bdtools::matroska::schema::ids;
 use bdtools::matroska::track::{self, TrackKind};
 use bdtools::mux::options::TrackOptions;
+use bdtools::packetizer::PacketizerOptions;
+use bdtools::source::av::TrackPlan;
 
 use common::{OUT, media, run};
 use remux::{ReadTrack, read_tracks, remux, remux_layers};
@@ -164,7 +166,8 @@ fn dolby_vision_in_two_layers() {
     let output = output_path("dovi");
     const RPU: [u8; 8] = [0, 0, 0, 1, 0x7C, 1, 0x19, 8];
     let add_metadata = |data: &mut Vec<u8>| data.extend_from_slice(&RPU);
-    let warnings = remux_layers(&base, &enhancement, &output, add_metadata).unwrap();
+    let plan = TrackPlan::Copy(PacketizerOptions::default());
+    let warnings = remux_layers(&base, &enhancement, &output, add_metadata, &plan).unwrap();
     assert_eq!(warnings, [""; 0]);
 
     // Players without Dolby Vision show the base layer.

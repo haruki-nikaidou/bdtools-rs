@@ -172,6 +172,8 @@ pub struct FileOptions {
     pub probe_range_percentage: Option<f64>,
     /// Copied from the global options.
     pub default_language: Option<Language>,
+    /// Copied from the global options.
+    pub threads: Option<u32>,
 }
 
 impl Default for FileOptions {
@@ -201,6 +203,7 @@ impl Default for FileOptions {
             keep_dolby_vision_layers_separate: false,
             probe_range_percentage: None,
             default_language: None,
+            threads: None,
         }
     }
 }
@@ -464,6 +467,8 @@ pub struct EncodeSpec {
     pub pix_fmt: Option<String>,
     /// A libavfilter graph with one input and one output.
     pub filter: Option<String>,
+    /// The number of threads; libavcodec chooses it when missing.
+    pub threads: Option<u32>,
 }
 
 impl EncodeOptions {
@@ -674,6 +679,7 @@ impl InputSpec {
                 bit_rate: options.bit_rate,
                 pix_fmt,
                 filter,
+                threads: self.file.threads,
             })),
             Some(CodecChoice::Copy) | None if has_own_details => Err(Error::Invalid(format!(
                 "there are encoding options for track {tid}, but it is not encoded"

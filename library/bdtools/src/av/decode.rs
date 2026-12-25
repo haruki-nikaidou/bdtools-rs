@@ -50,11 +50,12 @@ impl Decoder {
             None => self.decoder.send_eof(),
         };
         match result {
-            Err(AvError::InvalidData) => {
+            Ok(()) => Ok(()),
+            Err(err @ AvError::Eof) => Err(err.into()),
+            Err(_) => {
                 self.damaged += 1;
                 Ok(())
             }
-            result => Ok(result?),
         }
     }
 
@@ -64,12 +65,12 @@ impl Decoder {
             let mut frame = ffi::empty_frame();
             match self.decoder.receive_frame(&mut frame) {
                 Ok(()) => return Ok(Some(frame)),
-                Err(AvError::InvalidData) => self.damaged += 1,
                 Err(AvError::Eof) => return Ok(None),
                 Err(AvError::Other { errno }) if errno == ffmpeg_next::error::EAGAIN => {
                     return Ok(None);
                 }
-                Err(err) => return Err(err.into()),
+                // The packet is used up. Decoders have many codes for data they cannot read.
+                Err(_) => self.damaged += 1,
             }
         }
     }

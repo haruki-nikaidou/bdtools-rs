@@ -2,8 +2,6 @@
 
 #![allow(dead_code, reason = "every test binary uses a part of this module")]
 
-pub mod transcode;
-
 use std::cell::RefCell;
 use std::fs::File;
 use std::path::Path;
@@ -28,7 +26,6 @@ use bdtools::matroska::writer::{
 };
 use bdtools::mux::merge;
 use bdtools::mux::options::{InputSpec, MergeJob, TrackOptions, TrackSel};
-use bdtools::packetizer::PacketizerOptions;
 use bdtools::report::Reporter;
 use bdtools::rng::UidSource;
 use bdtools::source::av::{PacketizedSource, TrackPlan};
@@ -152,6 +149,7 @@ pub fn remux_layers(
     enhancement: &Path,
     output: &Path,
     change: impl Fn(&mut Vec<u8>),
+    plan: &TrackPlan,
 ) -> Result<Vec<String>, Error> {
     bdtools::av::init(0);
     let open = |path: &Path| Demuxer::open(AvInput::Path(path.to_owned()), None, &[], true);
@@ -168,7 +166,7 @@ pub fn remux_layers(
     let asked = RefCell::new(Vec::new());
     let plan = |tid, info: &AvStreamInfo| {
         asked.borrow_mut().push((tid, info.width));
-        TrackPlan::Copy(PacketizerOptions::default())
+        Ok(plan.clone())
     };
     let mut warnings = Warnings::default();
     let langs = Tables::builtin();

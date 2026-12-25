@@ -487,6 +487,7 @@ fn encoding_options_of_a_track_are_collected() {
     ]);
     let option = |name: &str, value: &str| (name.to_owned(), value.to_owned());
     let video = EncodeSpec {
+        threads: None,
         encoder: "libx264".into(),
         // The last value of a name counts, so the one for all tracks comes first.
         options: vec![

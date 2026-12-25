@@ -75,15 +75,13 @@ enum Stage {
 }
 
 impl Transcoder {
-    /// Sets up the transcoder for a stream with these parameters. With `None` threads,
-    /// libavcodec chooses their number.
+    /// Sets up the transcoder for a stream with these parameters.
     pub fn new(
         parameters: codec::Parameters,
         info: &AvStreamInfo,
         spec: &EncodeSpec,
-        threads: Option<u32>,
     ) -> Result<Self, Error> {
-        let threads = threads.unwrap_or(0);
+        let threads = spec.threads.unwrap_or(0);
         // The cheapest check comes first; it also refuses other kinds of streams.
         let codec = find_encoder(&spec.encoder, info.medium)?;
         let user_filter = spec.filter.clone();
