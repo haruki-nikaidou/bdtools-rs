@@ -69,7 +69,7 @@ pub(super) fn is_first_line(line: &str) -> bool {
 
 /// Reads a cue sheet. The chapters and the tags that point to them get their UIDs here; the
 /// languages are missing.
-pub(super) fn read(text: &str, name_format: &str, uids: &mut UidSource) -> Result<Loaded, Error> {
+pub(crate) fn read(text: &str, name_format: &str, uids: &mut UidSource) -> Result<Loaded, Error> {
     let sheet = parse(text)?;
     let mut atoms = Vec::new();
     let mut tags = Vec::new();

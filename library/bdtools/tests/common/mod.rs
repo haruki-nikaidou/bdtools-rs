@@ -66,6 +66,13 @@ pub fn text_file(name: &str, content: &str) -> PathBuf {
     path
 }
 
+/// The file `name` in [`media_dir`] with the given bytes.
+pub fn binary_file(name: &str, content: &[u8]) -> PathBuf {
+    publish(name, |temp| {
+        fs::write(media_dir().join(temp), content).expect("write a binary file");
+    })
+}
+
 /// 4 s of H.264 (320x240, 24000/1001 fps, B-frames) and AAC (48 kHz, mono).
 pub fn avc_aac_mp4() -> PathBuf {
     let encoders = [
@@ -88,6 +95,30 @@ pub fn ref_mkv() -> PathBuf {
         "mkvmerge",
         &["-q", "-o", OUT, "--disable-lacing", "avc_aac.mp4"],
     )
+}
+
+/// [`avc_aac_mp4`], [`subs_srt`], [`chapters_xml`], a global tag and the attachment
+/// `for-extract.bin` (every byte value) muxed by mkvmerge, with laced audio.
+pub fn extract_mkv() -> PathBuf {
+    avc_aac_mp4();
+    subs_srt();
+    chapters_xml();
+    text_file(
+        "for-extract-tags.xml",
+        "<?xml version=\"1.0\"?>\n<Tags><Tag><Simple><Name>TITLE</Name>\
+         <String>A &amp; B</String></Simple></Tag></Tags>\n",
+    );
+    binary_file(
+        "for-extract.bin",
+        &std::array::from_fn::<u8, 256, _>(|i| i as u8),
+    );
+    #[rustfmt::skip]
+    let args = [
+        "-q", "-o", OUT, "--chapters", "chapters.xml", "--global-tags", "for-extract-tags.xml",
+        "--attachment-name", "stored name.bin", "--attach-file", "for-extract.bin",
+        "avc_aac.mp4", "subs.srt",
+    ];
+    media("for-extract.mkv", "mkvmerge", &args)
 }
 
 /// Two subtitles inside the 4 s of the other samples.
