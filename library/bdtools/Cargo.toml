@@ -9,12 +9,13 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+encoding_rs.workspace = true
 flate2.workspace = true
 getrandom.workspace = true
 jiff.workspace = true
 oxilangtag.workspace = true
+quick-xml.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-quick-xml.workspace = true
 serde_json.workspace = true
