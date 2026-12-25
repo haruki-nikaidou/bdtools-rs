@@ -260,6 +260,19 @@ impl<W: Write + Seek> SegmentWriter<W> {
                 .map_or(0, |cluster| cluster.fill.payload)
     }
 
+    /// About the size the file would have if it was finished now, apart from the elements given to
+    /// `finish`.
+    pub fn expected_len(&self) -> u64 {
+        // An ID, a size and a block header; and a CuePoint with everything in it.
+        const BLOCK_OVERHEAD: u64 = 8;
+        const CUE_LEN: u64 = 24;
+        let waiting = self
+            .cluster
+            .as_ref()
+            .map_or(0, |cluster| cluster.fill.blocks);
+        self.bytes_written() + waiting as u64 * BLOCK_OVERHEAD + self.cues.len() as u64 * CUE_LEN
+    }
+
     /// Writes the open Cluster, if there is one.
     fn close_cluster(&mut self) -> Result<(), Error> {
         let Some(cluster) = self.cluster.take() else {

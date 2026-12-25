@@ -18,9 +18,7 @@ use bdtools::matroska::index::{ParseMode, SegmentIndex, index_segment};
 use bdtools::matroska::load::load_merged;
 use bdtools::matroska::schema::{ElementId, ids};
 use bdtools::matroska::{chapters, info, tags, track};
-use bdtools::mux::options::{
-    AppendMapping, InputSpec, LinkOptions, MergeJob, SplitSpec, TrackOptions, TrackSel, parse,
-};
+use bdtools::mux::options::{AppendMapping, InputSpec, MergeJob, TrackOptions, TrackSel, parse};
 use bdtools::mux::{MergeOutcome, merge};
 use bdtools::report::Reporter;
 use bdtools::rng::UidSource;
@@ -322,14 +320,7 @@ fn jobs_that_cannot_work_are_refused_before_there_is_an_output() {
         assert!(!output.ends_with("refused.mkv") || !output.exists());
         error
     };
-    let unsupported: [fn(&mut MergeJob); 4] = [
-        |job| job.split = Some(SplitSpec::Size(1)),
-        |job| {
-            job.link = LinkOptions {
-                link: true,
-                ..LinkOptions::default()
-            }
-        },
+    let unsupported: [fn(&mut MergeJob); 2] = [
         |job| {
             let mut second = job.inputs[0].clone();
             second.append = true;

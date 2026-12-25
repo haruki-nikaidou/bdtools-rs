@@ -5,13 +5,15 @@
 
 mod interleave;
 mod metadata;
+mod naming;
 pub mod options;
 mod output;
+mod split;
 mod sync;
 mod tracks;
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::context::Context;
@@ -19,14 +21,15 @@ use crate::ebml::Element;
 use crate::error::Error;
 use crate::matroska::schema::ids;
 use crate::matroska::track::TrackKind;
-use crate::matroska::writer::{WriterOptions, check_webm_tracks};
+use crate::matroska::writer::{Frame, WriterOptions, check_webm_tracks};
 use crate::report::Reporter;
 use crate::rng::UidSource;
 use crate::source::{self, OpenPurpose, Source, SourceTrack};
-use interleave::{Chain, Feed, Interleaver};
+use interleave::{Chain, Feed, Interleaver, Timed};
 use metadata::{CopiedTrack, InfoTemplate, MetadataSource};
-use options::{ClusterLength, GlobalOptions, InputSpec, MergeJob};
-use output::{OutputFile, OutputPlan, StatisticsPlan};
+use options::{ChapterSplit, ClusterLength, GlobalOptions, InputSpec, MergeJob, SplitSpec};
+use output::{OutputPlan, Outputs, StatisticsPlan, is_same};
+use split::{Part, Position, Splitter};
 use sync::Timeline;
 use tracks::{Selected, TrackRole, UsedUids};
 
@@ -64,7 +67,7 @@ pub fn merge(
     };
     let mut files = Vec::new();
     if let Some(prepared) = prepare(job, ctx, &mut monitor)? {
-        files = run(job, prepared, ctx, &mut monitor)?;
+        files = run(prepared, ctx, &mut monitor)?;
     }
     if ctx.cancel.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
@@ -106,20 +109,17 @@ impl Reporter for Monitor<'_> {
 
 /// Refuses jobs that cannot work, before anything is opened.
 fn check(job: &MergeJob) -> Result<(), Error> {
-    let unsupported = [
-        ("--split", job.split.is_some()),
-        ("linking files", job.link != options::LinkOptions::default()),
-        (
-            "appending files",
-            !job.append_to.is_empty() || job.inputs.iter().any(|input| input.append),
-        ),
-    ];
+    let unsupported = [(
+        "appending files",
+        !job.append_to.is_empty() || job.inputs.iter().any(|input| input.append),
+    )];
     if let Some((what, _)) = unsupported.into_iter().find(|&(_, wanted)| wanted) {
         return Err(Error::Unsupported(format!("{what} is not possible yet")));
     }
     for input in &job.inputs {
         input.file.check()?;
-        if input.paths.iter().any(|path| is_same(path, &job.output)) {
+        // The names of the parts of a split output are checked when they are known.
+        if job.split.is_none() && input.paths.iter().any(|path| is_same(path, &job.output)) {
             return Err(Error::Invalid(format!(
                 "{} is both an input and the output",
                 job.output.display()
@@ -127,14 +127,6 @@ fn check(job: &MergeJob) -> Result<(), Error> {
         }
     }
     Ok(())
-}
-
-/// Whether two paths lead to the same existing file.
-fn is_same(a: &Path, b: &Path) -> bool {
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
 }
 
 /// An input with its reader.
@@ -157,10 +149,9 @@ impl OpenInput {
 /// Everything that is known before the first frame.
 struct Prepared {
     chains: Vec<Chain>,
-    plan: OutputPlan,
-    info: InfoTemplate,
-    /// A Chapters element, maybe without children.
-    chapters: Element,
+    outputs: Outputs,
+    /// `None` when the output is one file.
+    splitter: Option<Splitter>,
     /// The chain whose end ends the run.
     stop_after: Option<usize>,
 }
@@ -274,12 +265,18 @@ fn prepare(
     let title = inputs
         .first()
         .and_then(|input| input.source.container().title.as_deref());
-    let info = InfoTemplate::new(&job.global, title, timestamp_scale, ctx)?;
+    let info = InfoTemplate::new(job, title, timestamp_scale, ctx)?;
     if monitor.should_stop() {
         return Ok(None);
     }
 
+    let splitter = job.split.as_ref().map(|spec| {
+        let leader = first_video.or(first_audio).unwrap_or(0);
+        splitter(job, spec, leader, &metadata.chapters, monitor)
+    });
     let plan = OutputPlan {
+        path: job.output.clone(),
+        is_split: splitter.is_some(),
         writer: writer_options(job, timestamp_scale),
         tracks: out_tracks,
         track_uids,
@@ -289,7 +286,12 @@ fn prepare(
             writing_app: ctx.app.writing_app.clone(),
             date: ctx.now.filter(|_| job.global.deterministic.is_none()),
         }),
-        flush_on_close: job.global.flush_on_close,
+        inputs: job
+            .inputs
+            .iter()
+            .flat_map(|input| input.paths.iter().cloned())
+            .collect(),
+        global: job.global.clone(),
     };
     let chains = inputs
         .into_iter()
@@ -302,9 +304,8 @@ fn prepare(
         .collect();
     Ok(Some(Prepared {
         chains,
-        plan,
-        info,
-        chapters: metadata.chapters,
+        outputs: Outputs::new(plan, info, metadata.chapters),
+        splitter,
         stop_after: first_video
             .filter(|_| job.global.stop_after_video_ends)
             .map(|index| selected[index].input),
@@ -335,6 +336,29 @@ fn open(
     })
 }
 
+/// Begins the division of the output. Parts begin with keyframes of the track `leader`.
+fn splitter(
+    job: &MergeJob,
+    spec: &SplitSpec,
+    leader: usize,
+    chapters: &Element,
+    reporter: &mut dyn Reporter,
+) -> Splitter {
+    let mut starts = Vec::new();
+    if let SplitSpec::Chapters(selection) = spec {
+        starts = split::chapter_starts(selection, chapters, 1);
+        let count = split::chapter_starts(&ChapterSplit::All, chapters, 1).len();
+        if let ChapterSplit::Numbers(numbers) = selection
+            && let Some(number) = numbers.iter().find(|&&number| number as usize > count)
+        {
+            reporter.warn(&format!(
+                "the output cannot be split at chapter {number}: there are {count} chapters"
+            ));
+        }
+    }
+    Splitter::new(spec, job.global.split_max_files, leader, starts)
+}
+
 fn writer_options(job: &MergeJob, timestamp_scale: u64) -> WriterOptions {
     let global = &job.global;
     let (cluster_max_ns, cluster_max_blocks) = match global.cluster_length {
@@ -357,48 +381,100 @@ fn writer_options(job: &MergeJob, timestamp_scale: u64) -> WriterOptions {
 
 /// Moves the frames to the output and returns the files that were written.
 fn run(
-    job: &MergeJob,
     prepared: Prepared,
     ctx: &mut Context,
     monitor: &mut Monitor<'_>,
 ) -> Result<Vec<PathBuf>, Error> {
     let Prepared {
         chains,
-        plan,
-        info,
-        chapters,
+        mut outputs,
+        mut splitter,
         stop_after,
     } = prepared;
     let mut frames = Interleaver::new(chains, monitor)?;
-    let generate = job.global.generate_chapters;
-    // Generated chapters are known only at the end, and there is one Chapters element.
-    let early_chapters = generate.is_none().then(|| chapters.clone());
-    let info = info.info(0, ctx);
-    let mut output = OutputFile::create(&job.output, &plan, 0, info, early_chapters)?;
+    if splitter.as_ref().is_none_or(Splitter::starts_with_file) {
+        outputs.open(0, ctx)?;
+    }
+    // The frames of the next part.
+    let mut waiting = Vec::new();
     while !monitor.should_stop() {
         let Some(next) = frames.next(monitor)? else {
             break;
         };
-        output.write(next.frame)?;
+        match &mut splitter {
+            Some(splitter) => {
+                split_frame(splitter, &mut waiting, &mut outputs, next, ctx, monitor)?;
+            }
+            None => outputs.write(next.frame, monitor)?,
+        }
         let (done, total) = frames.position();
         monitor.progress(done, total);
         if stop_after.is_some_and(|chain| frames.has_ended(chain)) {
             break;
         }
     }
-    let late_chapters = match generate {
-        Some(mode) => {
-            let duration = output.duration();
-            let mut generated = metadata::generated_chapters(mode, duration, &job.global, ctx)?;
-            let mut all = chapters;
-            all.children_mut().append(generated.children_mut());
-            Some(all)
-        }
-        None => None,
-    };
-    let path = output.finish(&plan, late_chapters)?;
+    if let Some(part) = splitter.as_mut().and_then(Splitter::take_next) {
+        switch(part, &mut waiting, &mut outputs, ctx, monitor)?;
+    }
+    let files = outputs.finish(ctx)?;
+    if files.is_empty() {
+        monitor.warn("no part of the inputs is in a range to keep, so there is no output");
+    }
     if !monitor.should_stop() {
         monitor.progress(1, 1);
     }
-    Ok(vec![path])
+    Ok(files)
+}
+
+/// Writes a frame of an output that is split, or lets it wait for the part it belongs to.
+fn split_frame(
+    splitter: &mut Splitter,
+    waiting: &mut Vec<Frame>,
+    outputs: &mut Outputs,
+    next: Timed,
+    ctx: &mut Context,
+    monitor: &mut Monitor<'_>,
+) -> Result<(), Error> {
+    let Timed { sort_ts, frame } = next;
+    let position = Position {
+        track: frame.track,
+        keyframe: frame.keyframe,
+        // Frames in front of the start were left out.
+        timestamp: u64::try_from(frame.timestamp).unwrap_or(0),
+        sort_ts,
+    };
+    let size = || match waiting.as_slice() {
+        [] => outputs.size(),
+        frames => frames.iter().map(|frame| frame.data.len() as u64).sum(),
+    };
+    let route = splitter.route(&position, size);
+    if let Some(part) = route.switch_before {
+        switch(part, waiting, outputs, ctx, monitor)?;
+    }
+    if route.to_next {
+        waiting.push(frame);
+    } else {
+        outputs.write(frame, monitor)?;
+    }
+    if let Some(part) = route.switch_after {
+        switch(part, waiting, outputs, ctx, monitor)?;
+    }
+    Ok(())
+}
+
+/// Changes over to the part whose frames have been waiting.
+fn switch(
+    part: Part,
+    waiting: &mut Vec<Frame>,
+    outputs: &mut Outputs,
+    ctx: &mut Context,
+    monitor: &mut Monitor<'_>,
+) -> Result<(), Error> {
+    let first = waiting.iter().map(|frame| frame.timestamp).min();
+    let start = first.and_then(|first| u64::try_from(first).ok());
+    outputs.change(part, start.unwrap_or(part.start), ctx)?;
+    for frame in waiting.drain(..) {
+        outputs.write(frame, monitor)?;
+    }
+    Ok(())
 }

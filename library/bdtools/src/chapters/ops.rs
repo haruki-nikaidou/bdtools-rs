@@ -34,30 +34,52 @@ fn shift_scale_below(parent: &mut Element, offset: i64, num: u64, den: u64) {
 /// Keeps the chapters that overlap the time from `start` to `end` (`None`: the end of the file)
 /// and cuts them to it. A chapter without an end lasts until the next one on its level, or until
 /// its parent ends. With `rebase`, `start` becomes 0. Editions without chapters are removed.
-pub fn clip(mut chapters: Element, start: u64, end: Option<u64>, rebase: bool) -> Element {
-    let range = Range {
-        start,
-        end: end.unwrap_or(u64::MAX),
-        base: if rebase { start } else { 0 },
-    };
+pub fn clip(chapters: Element, start: u64, end: Option<u64>, rebase: bool) -> Element {
+    let end = end.unwrap_or(u64::MAX);
+    let base = if rebase { start } else { 0 };
+    transform(
+        chapters,
+        &Transform {
+            // A chapter may also be a single point in time.
+            keeps: &|from, to| from < end && (to > start || from >= start),
+            place: &|time| time.clamp(start, end) - base,
+        },
+    )
+}
+
+/// Takes the time from `start` to `end` out and closes the gap. Chapters inside it are removed;
+/// the others keep what is left of them. Chapters without an end are treated like in [`clip`].
+pub fn cut_out(chapters: Element, start: u64, end: u64) -> Element {
+    let len = end.saturating_sub(start);
+    transform(
+        chapters,
+        &Transform {
+            keeps: &|from, to| from < start || from >= end || to > end,
+            place: &|time| time.min(start).max(time.saturating_sub(len)),
+        },
+    )
+}
+
+/// How chapters are changed.
+struct Transform<'a> {
+    /// Whether the chapter with this start and end stays.
+    keeps: &'a dyn Fn(u64, u64) -> bool,
+    /// Maps old times to new ones.
+    place: &'a dyn Fn(u64) -> u64,
+}
+
+fn transform(mut chapters: Element, transform: &Transform<'_>) -> Element {
     chapters.children_mut().retain_mut(|edition| {
         if edition.id != ids::EDITION_ENTRY {
             return true;
         }
-        clip_atoms(edition, u64::MAX, &range);
+        transform_atoms(edition, u64::MAX, transform);
         edition.find(ids::CHAPTER_ATOM).is_some()
     });
     chapters
 }
 
-struct Range {
-    start: u64,
-    end: u64,
-    /// Subtracted from every time that is kept.
-    base: u64,
-}
-
-fn clip_atoms(parent: &mut Element, parent_end: u64, range: &Range) {
+fn transform_atoms(parent: &mut Element, parent_end: u64, transform: &Transform<'_>) {
     let mut starts: Vec<u64> = parent
         .find_all(ids::CHAPTER_ATOM)
         .filter_map(time_start)
@@ -73,17 +95,15 @@ fn clip_atoms(parent: &mut Element, parent_end: u64, range: &Range) {
             let next = starts.partition_point(|&other| other <= start);
             starts.get(next).copied().unwrap_or(parent_end)
         });
-        // A chapter may also be a single point in time.
-        let is_inside = start < range.end && (end > range.start || start >= range.start);
-        if !is_inside {
+        if !(transform.keeps)(start, end) {
             return false;
         }
-        let place = |time: u64| time.clamp(range.start, range.end) - range.base;
+        let place = transform.place;
         atom.set(Element::uint(ids::CHAPTER_TIME_START, place(start)));
         if explicit_end.is_some() {
             atom.set(Element::uint(ids::CHAPTER_TIME_END, place(end)));
         }
-        clip_atoms(atom, end, range);
+        transform_atoms(atom, end, transform);
         true
     });
 }
@@ -170,5 +190,27 @@ mod tests {
             assert!(editions(&clipped).all(|edition| atoms(edition).next().is_some()));
         }
         assert_eq!(list(&clip(sample(), 60, None, false)), ["B 60-70", "C 70-"]);
+    }
+
+    #[test]
+    fn a_gap_is_closed() {
+        let cases: [(u64, u64, &[&str]); 4] = [
+            (10, 40, &["A 5-", "A1 6-", "A2 10-", "B 20-40", "C 40-"]),
+            (0, 60, &["B 0-10", "C 10-"]),
+            (
+                55,
+                65,
+                &["A 5-", "A1 6-", "A2 35-", "B 50-60", "C 60-", "D 20-20"],
+            ),
+            (
+                6,
+                6,
+                &["A 5-", "A1 6-", "A2 35-", "B 50-70", "C 70-", "D 20-20"],
+            ),
+        ];
+        for (start, end, expected) in cases {
+            let cut = cut_out(sample(), start, end);
+            assert_eq!(list(&cut), expected, "{start}-{end}");
+        }
     }
 }

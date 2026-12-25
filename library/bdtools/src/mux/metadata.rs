@@ -2,7 +2,9 @@
 
 use std::collections::HashMap;
 
-use super::options::{AttachmentScope, GlobalOptions, InputSpec, MergeJob, TimestampScale};
+use super::options::{
+    AttachmentScope, GlobalOptions, InputSpec, LinkOptions, MergeJob, TimestampScale,
+};
 use super::tracks::UsedUids;
 use crate::attachment::legacy_font_mime;
 use crate::chapters::generate::{ChapterPoint, DEFAULT_NAME_TEMPLATE, generate, interval_starts};
@@ -11,7 +13,7 @@ use crate::context::Context;
 use crate::ebml::Element;
 use crate::error::Error;
 use crate::lang::Language;
-use crate::matroska::schema::ids;
+use crate::matroska::schema::{ElementId, ids};
 use crate::matroska::track::{self, TrackKind};
 use crate::matroska::writer::OutTrack;
 use crate::matroska::{attachments, info};
@@ -334,18 +336,22 @@ pub(super) fn timestamp_scale(global: &GlobalOptions, tracks: &[OutTrack]) -> u6
 #[derive(Debug)]
 pub(super) struct InfoTemplate {
     info: Element,
-    /// From `--segment-uid`, or from the segment info file for the first output file.
+    /// From `--segment-uid`, or from the segment info file for the first output file. The rest are
+    /// drawn when they are needed.
     segment_uids: Vec<[u8; 16]>,
+    link: LinkOptions,
 }
 
 impl InfoTemplate {
     /// `title` is the one of the first input.
     pub fn new(
-        global: &GlobalOptions,
+        job: &MergeJob,
         title: Option<&str>,
         timestamp_scale: u64,
         ctx: &Context,
     ) -> Result<Self, Error> {
+        let global = &job.global;
+        let mut link = job.link;
         let mut children = vec![
             Element::uint(ids::TIMESTAMP_SCALE, timestamp_scale),
             Element::text(ids::MUXING_APP, &ctx.app.muxing_app),
@@ -367,21 +373,69 @@ impl InfoTemplate {
                 segment_uids.extend(info::segment_uuid(&loaded));
             }
             loaded.remove_all(ids::SEGMENT_UUID);
+            // These belong to the first and the last output file.
+            link.previous = link.previous.or(uuid_of(&loaded, ids::PREV_UUID));
+            link.next = link.next.or(uuid_of(&loaded, ids::NEXT_UUID));
+            loaded.remove_all(ids::PREV_UUID);
+            loaded.remove_all(ids::NEXT_UUID);
             children.append(loaded.children_mut());
         }
         Ok(Self {
             info: Element::master(ids::INFO, children),
             segment_uids,
+            link,
         })
     }
 
-    /// The Info of the output file with an index, with a Duration of 0.
-    pub fn info(&self, file: usize, ctx: &mut Context) -> Element {
-        let uid = self.segment_uids.get(file).copied();
-        let uid = uid.unwrap_or_else(|| ctx.uids.next_uid128());
+    /// Whether the output files are linked, which makes them one timeline.
+    pub fn links_files(&self) -> bool {
+        self.link.link
+    }
+
+    fn segment_uid(&mut self, file: usize, ctx: &mut Context) -> [u8; 16] {
+        while self.segment_uids.len() <= file {
+            self.segment_uids.push(ctx.uids.next_uid128());
+        }
+        self.segment_uids[file]
+    }
+
+    /// The Info of the output file with an index, with a Duration of 0. It has the NextUUID of a
+    /// file that is not the last one, or else room for the one of the last file.
+    pub fn info(&mut self, file: usize, ctx: &mut Context) -> Element {
+        let uid = self.segment_uid(file, ctx);
+        let previous = match file.checked_sub(1) {
+            None => self.link.previous,
+            Some(previous) if self.link.link => Some(self.segment_uid(previous, ctx)),
+            Some(_) => None,
+        };
+        let next = if self.link.link {
+            Some(self.segment_uid(file + 1, ctx))
+        } else {
+            self.link.next
+        };
         let mut info = self.info.clone();
         info.set(Element::binary(ids::SEGMENT_UUID, uid));
         info.set(Element::float(ids::DURATION, 0.0));
+        if let Some(previous) = previous {
+            info.set(Element::binary(ids::PREV_UUID, previous));
+        }
+        if let Some(next) = next {
+            info.set(Element::binary(ids::NEXT_UUID, next));
+        }
         info
     }
+
+    /// Corrects the NextUUID when it is known whether a file is the last one.
+    pub fn complete(&self, info: &mut Element, is_last: bool) {
+        if is_last && let Some(next) = self.link.next {
+            info.set(Element::binary(ids::NEXT_UUID, next));
+        } else if is_last || !self.link.link {
+            info.remove_all(ids::NEXT_UUID);
+        }
+    }
+}
+
+/// A SegmentUUID in an Info element. The segment info file has only ones of the right length.
+fn uuid_of(info: &Element, id: ElementId) -> Option<[u8; 16]> {
+    info.binary_of(id)?.try_into().ok()
 }
