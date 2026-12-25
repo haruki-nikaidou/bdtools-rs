@@ -161,6 +161,11 @@ impl<'a> BitReader<'a> {
         Some(())
     }
 
+    /// Skips to the next byte boundary.
+    pub(super) fn align(&mut self) {
+        self.pos = self.pos.next_multiple_of(8);
+    }
+
     /// Reads an unsigned number of up to 32 bits.
     pub(super) fn number(&mut self, count: u32) -> Option<i64> {
         self.bits(count).and_then(|value| value.try_into().ok())
@@ -279,7 +284,7 @@ mod tests {
 
         let mut reader = BitReader::new(&data);
         assert_eq!(reader.bits(12), Some(0b1010_0110_0100));
-        reader.skip(4).unwrap();
+        reader.align();
         assert_eq!(reader.byte(8), Some(0x80));
         assert_eq!(reader.flag(), None);
         assert_eq!(reader.skip(1), None);

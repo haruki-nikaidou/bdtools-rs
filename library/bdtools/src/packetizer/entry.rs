@@ -198,6 +198,10 @@ pub(super) struct Mastering {
 }
 
 impl Hdr {
+    pub(super) fn is_complete(&self) -> bool {
+        self.mastering.is_some() && self.light.is_some()
+    }
+
     pub(super) fn from_side_data(info: &AvStreamInfo) -> Self {
         Self {
             mastering: side_data(info, SideData::MasteringDisplayMetadata)

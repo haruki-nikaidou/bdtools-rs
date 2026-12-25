@@ -2,12 +2,16 @@
 //! from the picture order counts, which the submodules read from the slice headers.
 
 mod h264;
+mod hevc;
+mod vvc;
 
 use std::collections::VecDeque;
 
 use super::{AvPacket, nal};
 
 pub(super) use h264::H264Order;
+pub(super) use hevc::HevcOrder;
+pub(super) use vvc::VvcOrder;
 
 /// The largest number of pictures that can come before one that is shown earlier: 16 frames of
 /// two fields.

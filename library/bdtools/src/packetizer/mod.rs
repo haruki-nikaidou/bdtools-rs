@@ -11,6 +11,7 @@ pub(crate) mod dovi;
 mod dvbsub;
 mod entry;
 mod h264;
+pub(crate) mod hevc;
 pub(crate) mod nal;
 mod order;
 mod passthrough;
@@ -20,6 +21,7 @@ mod testing;
 mod text;
 mod textst;
 mod vobsub;
+mod vvc;
 
 use std::collections::VecDeque;
 
@@ -398,6 +400,8 @@ pub fn create(info: &AvStreamInfo, opts: &PacketizerOptions) -> Result<Box<dyn P
     }
     match info.codec {
         Id::H264 => h264::create(info, opts),
+        Id::HEVC => hevc::create(info, opts),
+        Id::VVC => vvc::create(info, opts),
         Id::VP8 => passthrough::video(info, opts, "V_VP8", Vec::new()),
         Id::VP9 => passthrough::video(info, opts, "V_VP9", Vec::new()),
         Id::FFV1 => passthrough::video(info, opts, "V_FFV1", info.extradata.clone()),

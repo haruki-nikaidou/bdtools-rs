@@ -259,4 +259,6 @@ fn h264_fields_have_their_own_counts() {
 fn headers_without_their_parameter_sets_say_nothing() {
     let slice = h264_slice(true, 0, &[Ue(0)]);
     assert_eq!(H264Order::default().read(&slice), None);
+    assert_eq!(HevcOrder::default().read(&[0, 0, 1, 0x26, 1, 0xAF]), None);
+    assert_eq!(VvcOrder::default().read(&[0, 0, 1, 0, 0x39, 0x80]), None);
 }
