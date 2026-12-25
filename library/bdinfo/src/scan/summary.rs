@@ -5,6 +5,7 @@
 
 use crate::playlist::chapters::ChapterSummary;
 use crate::playlist::order::{self, PlaylistFilter};
+use crate::scan::shortfall::{self, ShortStreamFile};
 use crate::stream::{Pid, TsStreamType};
 use crate::ts::{bytes_to_f64, packet_size, round_long};
 
@@ -62,6 +63,14 @@ impl Disc {
     #[must_use]
     pub fn presentation_order(&self, filter: &PlaylistFilter) -> Vec<usize> {
         order::presentation_order(&self.playlists, filter)
+    }
+
+    /// The stream files in which much less was measured than the playlists
+    /// declare. Files that were not measured are not among them. A file whose
+    /// reading failed is, if the part that was read has been kept.
+    #[must_use]
+    pub fn short_stream_files(&self) -> Vec<ShortStreamFile> {
+        shortfall::short_stream_files(&self.playlists)
     }
 
     /// The names of the disc's special features in the order the report lists
