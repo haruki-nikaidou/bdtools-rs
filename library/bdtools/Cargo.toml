@@ -12,6 +12,7 @@ workspace = true
 flate2.workspace = true
 getrandom.workspace = true
 jiff.workspace = true
+oxilangtag.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
