@@ -1,5 +1,6 @@
 //! Results of a disc scan.
 
+pub mod metadata;
 pub mod progress;
 mod shortfall;
 mod summary;
