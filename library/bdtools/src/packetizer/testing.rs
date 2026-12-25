@@ -3,8 +3,9 @@
 use ffmpeg_next::codec::Id;
 use ffmpeg_next::media;
 
-use super::AvPacket;
+use super::{AvPacket, Packetizer};
 use crate::av::stream_info::AvStreamInfo;
+use crate::matroska::writer::Frame;
 
 /// A video stream of 320x240 pixels and 24000/1001 frames per second, without anything else.
 pub(super) fn video_info(codec: Id) -> AvStreamInfo {
@@ -98,4 +99,8 @@ pub(super) fn annexb(units: &[&[u8]]) -> Vec<u8> {
         data.extend_from_slice(unit);
     }
     data
+}
+
+pub(super) fn pop_all(packetizer: &mut dyn Packetizer) -> Vec<(i64, Frame)> {
+    std::iter::from_fn(|| packetizer.pop()).collect()
 }

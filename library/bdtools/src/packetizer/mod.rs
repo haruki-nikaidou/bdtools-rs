@@ -7,11 +7,13 @@
 //!
 //! The mapping of the codecs follows `libavformat/matroskaenc.c` of FFmpeg (LGPL-2.1-or-later).
 
+mod av1;
 pub(crate) mod dovi;
 mod dvbsub;
 mod entry;
 mod h264;
 pub(crate) mod hevc;
+mod mpegvideo;
 pub(crate) mod nal;
 mod order;
 mod passthrough;
@@ -20,6 +22,7 @@ mod pgs;
 mod testing;
 mod text;
 mod textst;
+mod vfw;
 mod vobsub;
 mod vvc;
 
@@ -402,6 +405,10 @@ pub fn create(info: &AvStreamInfo, opts: &PacketizerOptions) -> Result<Box<dyn P
         Id::H264 => h264::create(info, opts),
         Id::HEVC => hevc::create(info, opts),
         Id::VVC => vvc::create(info, opts),
+        Id::AV1 => av1::create(info, opts),
+        Id::MPEG1VIDEO => mpegvideo::create(info, opts, "V_MPEG1"),
+        Id::MPEG2VIDEO => mpegvideo::create(info, opts, "V_MPEG2"),
+        Id::MPEG4 => mpegvideo::create_asp(info, opts),
         Id::VP8 => passthrough::video(info, opts, "V_VP8", Vec::new()),
         Id::VP9 => passthrough::video(info, opts, "V_VP9", Vec::new()),
         Id::FFV1 => passthrough::video(info, opts, "V_FFV1", info.extradata.clone()),
@@ -435,7 +442,10 @@ pub fn create(info: &AvStreamInfo, opts: &PacketizerOptions) -> Result<Box<dyn P
         Id::ASS | Id::SSA => text::ass(info),
         Id::WEBVTT => text::webvtt(info),
 
-        _ => Err(unsupported(info)),
+        _ => match info.medium {
+            media::Type::Video => vfw::create(info, opts),
+            _ => Err(unsupported(info)),
+        },
     }
 }
 
