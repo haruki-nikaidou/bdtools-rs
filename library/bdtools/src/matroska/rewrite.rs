@@ -35,6 +35,12 @@ impl RewritePlan {
     pub fn is_empty(&self) -> bool {
         self.operations.is_empty() && self.after.entries == self.before
     }
+
+    /// The index of the changed file. Planning the next change on it, before anything is written,
+    /// makes a series of plans that can be applied in the same order.
+    pub fn after(&self) -> &SegmentIndex {
+        &self.after
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

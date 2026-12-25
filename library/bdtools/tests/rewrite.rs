@@ -16,39 +16,6 @@ use bdtools::matroska::rewrite::{apply, plan_replace};
 use bdtools::matroska::schema::{ElementId, ids};
 use bdtools::matroska::{cues, info};
 
-const TAGS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<Tags>
-  <Tag>
-    <Targets/>
-    <Simple><Name>ARTIST</Name><String>Someone</String></Simple>
-  </Tag>
-</Tags>
-"#;
-
-/// `ref.mkv` with chapters, global tags and an attachment.
-fn rich_mkv() -> PathBuf {
-    common::ref_mkv();
-    common::chapters_xml();
-    common::subs_srt();
-    common::text_file("tags.xml", TAGS_XML);
-    common::media(
-        "rich.mkv",
-        "mkvmerge",
-        &[
-            "-q",
-            "-o",
-            common::OUT,
-            "--chapters",
-            "chapters.xml",
-            "--global-tags",
-            "tags.xml",
-            "--attach-file",
-            "subs.srt",
-            "ref.mkv",
-        ],
-    )
-}
-
 /// A copy of a sample that is edited in place.
 struct Edited {
     path: PathBuf,
@@ -225,7 +192,7 @@ fn info_of_every_size_can_be_written() {
 
 /// Removes, adds and changes everything that can be changed, in one session.
 fn edit_everything(name: &str, mode: ParseMode) {
-    let mut file = Edited::new(&rich_mkv(), name, mode);
+    let mut file = Edited::new(&common::rich_mkv(), name, mode);
     let before = file.identify();
     let [info, tracks, tags, chapters, attachments] = [
         ids::INFO,

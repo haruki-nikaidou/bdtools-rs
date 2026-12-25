@@ -104,12 +104,45 @@ pub fn chapters_xml() -> PathBuf {
     text_file("chapters.xml", CHAPTERS_XML)
 }
 
+/// [`ref_mkv`] with chapters, a global tag and an attachment (`subs.srt`).
+pub fn rich_mkv() -> PathBuf {
+    ref_mkv();
+    chapters_xml();
+    subs_srt();
+    text_file("tags.xml", TAGS_XML);
+    media(
+        "rich.mkv",
+        "mkvmerge",
+        &[
+            "-q",
+            "-o",
+            OUT,
+            "--chapters",
+            "chapters.xml",
+            "--global-tags",
+            "tags.xml",
+            "--attach-file",
+            "subs.srt",
+            "ref.mkv",
+        ],
+    )
+}
+
 #[rustfmt::skip]
 const SOURCES: [&str; 12] = [
     "-nostdin", "-v", "error", "-y",
     "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24000/1001:duration=4",
     "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=4",
 ];
+
+const TAGS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Tags>
+  <Tag>
+    <Targets/>
+    <Simple><Name>ARTIST</Name><String>Someone</String></Simple>
+  </Tag>
+</Tags>
+"#;
 
 const CHAPTERS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE Chapters SYSTEM "matroskachapters.dtd">
