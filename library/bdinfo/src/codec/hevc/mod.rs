@@ -191,3 +191,8 @@ fn register<T: Clone + Default>(sets: &mut Vec<T>, id: u32, set: T) {
 fn to_offset(position: usize) -> i64 {
     i64::try_from(position).unwrap_or(i64::MAX)
 }
+
+#[cfg(test)]
+mod testing;
+#[cfg(test)]
+mod tests;

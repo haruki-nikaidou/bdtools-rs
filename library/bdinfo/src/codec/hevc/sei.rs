@@ -229,3 +229,6 @@ fn read_registered_user_data(buffer: &mut BitBuffer, hdr: &mut HdrMetadata, size
 fn skip_bytes(buffer: &mut BitBuffer, count: usize) {
     buffer.skip_bytes(i32::try_from(count).unwrap_or(i32::MAX), true);
 }
+
+#[cfg(test)]
+mod tests;

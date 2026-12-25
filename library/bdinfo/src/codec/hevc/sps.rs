@@ -378,3 +378,6 @@ const fn matrix_coefficients(code: u8) -> &'static str {
         _ => "",
     }
 }
+
+#[cfg(test)]
+mod tests;
