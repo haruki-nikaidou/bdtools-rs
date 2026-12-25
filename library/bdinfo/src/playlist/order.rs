@@ -11,6 +11,7 @@ use std::fmt::Write as _;
 
 use super::chapters::seconds_to_ticks;
 pub use crate::mpls::normalize_playlist_name;
+use crate::report::format::{group, time_hh_short};
 use crate::scan::PlaylistSummary;
 
 /// Upper limit for [`PlaylistFilter::short_playlist_seconds`] as user input: one
@@ -198,7 +199,7 @@ pub fn selection_table(playlists: &[PlaylistSummary], rows: &[(usize, usize)]) -
             position + 1,
             group,
             playlist.name,
-            clock_time(playlist.total_length),
+            time_hh_short(seconds_to_ticks(playlist.total_length)),
             size_cell(playlist.estimated_bytes()),
             size_cell((measured > 0).then_some(measured)),
         );
@@ -207,28 +208,7 @@ pub fn selection_table(playlists: &[PlaylistSummary], rows: &[(usize, usize)]) -
 }
 
 fn size_cell(bytes: Option<u64>) -> String {
-    bytes.map_or_else(|| "-".to_owned(), grouped)
-}
-
-/// `value` with a comma between groups of three digits.
-fn grouped(value: u64) -> String {
-    let digits = value.to_string();
-    let mut text = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            text.push(',');
-        }
-        text.push(digit);
-    }
-    text
-}
-
-/// Seconds as `hh:mm:ss`. Like all times of the report it drops whole days, and a
-/// negative time is shown as 0.
-fn clock_time(seconds: f64) -> String {
-    let seconds = seconds_to_ticks(seconds).max(0) / 10_000_000;
-    let (hours, minutes) = (seconds / 3600 % 24, seconds / 60 % 60);
-    format!("{hours:02}:{minutes:02}:{:02}", seconds % 60)
+    bytes.map_or_else(|| "-".to_owned(), |bytes| group(bytes.into()))
 }
 
 /// The stream files of the playlists named in `selection`. Unknown names are

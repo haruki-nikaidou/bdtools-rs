@@ -173,25 +173,6 @@ fn the_selection_table_spells_the_classic_columns() {
     );
 }
 
-#[test]
-fn sizes_are_grouped_by_thousands() {
-    assert_eq!(grouped(0), "0");
-    assert_eq!(grouped(7), "7");
-    assert_eq!(grouped(1_000), "1,000");
-    assert_eq!(grouped(1_234_567), "1,234,567");
-    assert_eq!(grouped(u64::MAX), "18,446,744,073,709,551,615");
-}
-
-#[test]
-fn the_seconds_resolution_spelling_reads_a_playlist_length() {
-    assert_eq!(clock_time(0.0), "00:00:00");
-    assert_eq!(clock_time(100.0), "00:01:40");
-    assert_eq!(clock_time(3661.0), "01:01:01");
-    assert_eq!(clock_time(93_600.0 + 65.0), "02:01:05");
-    assert_eq!(clock_time(-5.0), "00:00:00");
-    assert_eq!(clock_time(90_061.0), "01:01:01");
-}
-
 fn selection_disc() -> [PlaylistSummary; 3] {
     [
         playlist("00000.MPLS", 100.0, false, &["A.M2TS"]),
