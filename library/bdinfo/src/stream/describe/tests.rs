@@ -1,4 +1,5 @@
 use super::*;
+use crate::codec::hevc::ScanState;
 use crate::stream::{TsFrameRate, TsStreamBase, TsVideoFormat};
 
 /// A video stream of `stream_type` with everything else default.
@@ -668,7 +669,7 @@ fn full_description_joins_the_exact_format_info() {
     let mut stream = TsVideoStream::default();
     stream.base.stream_type = TsStreamType::HevcVideo;
     stream.extended_data = Some(HevcExtendedData {
-        mastering_display_luminance_exact: "min: 0.0010 cd/m2, max: 1000.0000 cd/m2".to_owned(),
+        state: ScanState::with_luminance(10, 10_000_000),
         extended_format_info: vec![
             "Mastering display luminance: min: 0.0010 cd/m2, max: 1000 cd/m2".to_owned(),
         ],

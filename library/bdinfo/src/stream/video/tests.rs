@@ -64,7 +64,7 @@ fn set_frame_rate_derives_enumerator_and_denominator() {
 #[test]
 fn the_exact_format_info_respells_only_the_luminance_entry() {
     let ext = HevcExtendedData {
-        mastering_display_luminance_exact: "min: 0.0010 cd/m2, max: 1000.0000 cd/m2".to_owned(),
+        state: ScanState::with_luminance(10, 10_000_000),
         extended_format_info: vec![
             "HDR10".to_owned(),
             "Mastering display luminance: min: 0.0010 cd/m2, max: 1000 cd/m2".to_owned(),
@@ -80,7 +80,7 @@ fn the_exact_format_info_respells_only_the_luminance_entry() {
     // Without a stored exact spelling the entries pass through unchanged.
     let plain = HevcExtendedData {
         extended_format_info: vec!["Mastering display luminance: raw".to_owned()],
-        mastering_display_luminance_exact: String::new(),
+        state: ScanState::default(),
     };
     assert_eq!(
         plain.extended_format_info_exact(),

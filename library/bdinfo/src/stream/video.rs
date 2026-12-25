@@ -1,5 +1,7 @@
 //! Video streams.
 
+use crate::codec::hevc::ScanState;
+
 use super::{TsAspectRatio, TsFrameRate, TsStreamBase, TsVideoFormat};
 
 /// Prefix of the format entry that carries the mastering luminance.
@@ -10,27 +12,23 @@ const LUMINANCE_LABEL: &str = "Mastering display luminance: ";
 pub struct HevcExtendedData {
     /// Chroma format, bit depth, colour and HDR entries, in display order.
     pub extended_format_info: Vec<String>,
-    /// The mastering luminance with four decimals on both bounds; empty when
-    /// none was signalled.
-    pub mastering_display_luminance_exact: String,
+    pub(crate) state: ScanState,
 }
 
 impl HevcExtendedData {
     /// [`extended_format_info`](Self::extended_format_info) with the mastering
-    /// luminance replaced by its four-decimal form.
+    /// luminance given to four decimals.
     #[must_use]
     pub fn extended_format_info_exact(&self) -> Vec<String> {
-        let exact = &self.mastering_display_luminance_exact;
-        self.extended_format_info
-            .iter()
-            .map(|entry| {
-                if entry.starts_with(LUMINANCE_LABEL) && !exact.is_empty() {
-                    format!("{LUMINANCE_LABEL}{exact}")
-                } else {
-                    entry.clone()
+        let mut info = self.extended_format_info.clone();
+        if let Some(exact) = self.state.exact_luminance() {
+            for entry in &mut info {
+                if entry.starts_with(LUMINANCE_LABEL) {
+                    *entry = format!("{LUMINANCE_LABEL}{exact}");
                 }
-            })
-            .collect()
+            }
+        }
+        info
     }
 }
 

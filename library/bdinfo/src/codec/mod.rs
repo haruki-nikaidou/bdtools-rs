@@ -9,6 +9,7 @@ pub mod ac3;
 pub mod avc;
 pub mod dts;
 pub mod dts_hd;
+pub mod hevc;
 pub mod lpcm;
 pub mod mpa;
 pub mod mpeg2;
