@@ -1,134 +1,12 @@
 //! `bdtools merge` as a program. Other tools say what is in the output.
 
-#[path = "../../../library/bdtools/tests/common/mod.rs"]
-mod common;
+mod muxing;
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-use bdtools::time::parse_timestamp;
-use common::OUT;
+use muxing::common::{self, OUT};
+use muxing::{Muxed, bdtools, frames, identify, merge, out, text};
 use serde_json::Value;
-
-struct Run {
-    code: Option<i32>,
-    stdout: String,
-    stderr: String,
-}
-
-fn bdtools(args: &[&str]) -> Run {
-    let output = Command::new(env!("CARGO_BIN_EXE_bdtools"))
-        .args(args)
-        .output()
-        .expect("run bdtools");
-    Run {
-        code: output.status.code(),
-        stdout: String::from_utf8(output.stdout).expect("UTF-8"),
-        stderr: String::from_utf8(output.stderr).expect("UTF-8"),
-    }
-}
-
-fn text(path: &Path) -> &str {
-    path.to_str().expect("UTF-8")
-}
-
-fn out(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_TARGET_TMPDIR")).join(name)
-}
-
-/// The output of a merge.
-struct Muxed {
-    path: PathBuf,
-    json: Value,
-}
-
-/// Runs `bdtools merge -o <name> <args>`, which must exit with 0 and print no warning, and checks
-/// that the output decodes without complaints.
-fn merge(name: &str, args: &[&str]) -> Muxed {
-    let path = out(name);
-    let run = bdtools(&[&["merge", "-q", "-o", text(&path)], args].concat());
-    assert_eq!(run.code, Some(0), "{args:?}: {}", run.stderr);
-    assert_eq!((&*run.stdout, &*run.stderr), ("", ""), "{args:?}");
-    let decoded = Command::new(common::tool("ffmpeg"))
-        .args(["-v", "error", "-nostdin", "-i", text(&path)])
-        .args(["-map", "0:v?", "-map", "0:a?", "-f", "null", "-"])
-        .output()
-        .expect("run ffmpeg");
-    let messages = String::from_utf8_lossy(&decoded.stderr);
-    assert_eq!(messages, "", "{args:?}");
-    let json = identify(&path);
-    assert_eq!(json["warnings"], Value::Array(vec![]), "{args:?}");
-    Muxed { path, json }
-}
-
-fn identify(path: &Path) -> Value {
-    serde_json::from_str(&common::run("mkvmerge", &["-J", text(path)])).expect("JSON")
-}
-
-impl Muxed {
-    /// A property of a track.
-    fn track(&self, tid: usize, name: &str) -> &Value {
-        &self.json["tracks"][tid]["properties"][name]
-    }
-
-    fn container(&self, name: &str) -> &Value {
-        &self.json["container"]["properties"][name]
-    }
-
-    /// A value of all tracks.
-    fn each(&self, name: &str) -> Vec<&Value> {
-        let tracks = self.json["tracks"].as_array().expect("tracks");
-        tracks
-            .iter()
-            .map(|track| match name {
-                "type" | "codec" => &track[name],
-                _ => &track["properties"][name],
-            })
-            .collect()
-    }
-
-    /// The timestamps in milliseconds, sizes and checksums of all frames by track.
-    fn frames(&self) -> BTreeMap<u64, Vec<(f64, u64, String)>> {
-        frames(&self.path)
-    }
-
-    fn info(&self) -> String {
-        let run = bdtools(&["info", "-a", text(&self.path)]);
-        assert_eq!(run.code, Some(0), "{}", run.stderr);
-        run.stdout
-    }
-}
-
-fn frames(path: &Path) -> BTreeMap<u64, Vec<(f64, u64, String)>> {
-    let run = bdtools(&["info", "-s", text(path)]);
-    let mut frames: BTreeMap<u64, Vec<_>> = BTreeMap::new();
-    for line in run
-        .stdout
-        .lines()
-        .filter(|line| !line.starts_with("Track "))
-    {
-        let fields: Vec<&str> = line.split(", ").collect();
-        let [track, timestamp, _, size, adler] = fields[..] else {
-            panic!("{line}");
-        };
-        let track = track.rsplit(' ').next().expect("a number");
-        let timestamp = timestamp.strip_prefix("timestamp ").expect("a timestamp");
-        frames
-            .entry(track.parse().expect("a number"))
-            .or_default()
-            .push((
-                parse_timestamp(timestamp).expect("a timestamp") as f64 / 1e6,
-                size.strip_prefix("size ")
-                    .expect("a size")
-                    .parse()
-                    .expect("a size"),
-                adler.to_owned(),
-            ));
-    }
-    assert!(!frames.is_empty(), "{}", run.stderr);
-    frames
-}
 
 fn vp9_opus_webm() -> PathBuf {
     common::avc_aac_mp4();
@@ -760,8 +638,6 @@ fn wrong_usage_exits_with_2() {
         &["+", source],
         &[],
         // Not possible yet.
-        &["--split", "2s", source],
-        &["--link", source],
         &[source, "+", source],
         &["[", source, source, "]"],
         // Not a file.
