@@ -440,3 +440,212 @@ fn backfilling_reaches_the_streams_of_every_angle() {
     assert_eq!(playlist.streams, expected);
     assert_eq!(playlist.angle_streams, [expected]);
 }
+
+#[test]
+fn siblings_of_a_stream_file_share_its_stem() {
+    assert_eq!(clip_stem("00000.M2TS"), "00000");
+    assert_eq!(clip_stem("00000.FMTS"), "00000");
+    assert_eq!(clip_stem("noext"), "noext");
+    assert_eq!(interleaved_name("00000.M2TS"), "00000.SSIF");
+}
+
+fn candidate(streams: &BTreeMap<u16, TsStream>) -> ClipCandidate<'_> {
+    ClipCandidate {
+        streams,
+        scanned: None,
+        length: 10.0,
+        relative_length: 1.0,
+        has_stream_file: true,
+        has_interleaved_file: false,
+    }
+}
+
+fn some_streams(count: u16) -> BTreeMap<u16, TsStream> {
+    (0..count)
+        .map(|pid| (pid, TsStream::Audio(TsAudioStream::default())))
+        .collect()
+}
+
+#[test]
+fn the_reference_clip_is_long_and_has_many_streams() {
+    let (two, five) = (some_streams(2), some_streams(5));
+    // The number of streams, the length and the presence of the chosen clip.
+    let chosen = |clips: &[ClipCandidate<'_>]| {
+        select_reference(clips).map(|clip| (clip.streams.len(), clip.length, clip.has_stream_file))
+    };
+    let first = candidate(&two);
+    assert_eq!(chosen(&[]), None);
+    assert_eq!(chosen(&[first]), Some((2, 10.0, true)));
+
+    let missing = ClipCandidate {
+        has_stream_file: false,
+        ..first
+    };
+    assert_eq!(chosen(&[missing, first]), Some((2, 10.0, true)));
+
+    let richer = candidate(&five);
+    assert_eq!(chosen(&[first, richer]), Some((5, 10.0, true)));
+    let short = ClipCandidate {
+        relative_length: 0.01,
+        ..richer
+    };
+    assert_eq!(chosen(&[first, short]), Some((2, 10.0, true)));
+
+    let longer = ClipCandidate {
+        length: 20.0,
+        ..first
+    };
+    assert_eq!(chosen(&[first, longer]), Some((2, 20.0, true)));
+    let longer_missing = ClipCandidate {
+        has_stream_file: false,
+        ..longer
+    };
+    assert_eq!(chosen(&[first, longer_missing]), Some((2, 10.0, true)));
+}
+
+#[test]
+fn a_quick_pass_leaves_no_counts() {
+    let clip = |payload_bytes, packet_count, packet_seconds| ScanClip {
+        name: "00000.M2TS".to_owned(),
+        payload_bytes,
+        packet_count,
+        packet_seconds,
+        ..ScanClip::default()
+    };
+    let mut playlists = [ScanPlaylist {
+        stream_clips: vec![clip(9, 8, 7.0)],
+        ..ScanPlaylist::default()
+    }];
+    clear_measurements(&mut playlists);
+    assert_eq!(playlists[0].stream_clips, [clip(0, 0, 0.0)]);
+}
+
+fn playlist_with_angles(angle_count: usize) -> ScanPlaylist {
+    ScanPlaylist {
+        angle_count,
+        ..ScanPlaylist::default()
+    }
+}
+
+/// The streams of a clip with AVC video.
+fn video_clip() -> BTreeMap<u16, TsStream> {
+    let mut stream = video(TsStreamType::AvcVideo);
+    stream.base.pid = Pid::new(0x1011);
+    BTreeMap::from([(0x1011, TsStream::Video(stream))])
+}
+
+#[test]
+fn a_playlist_gets_uncounted_copies_of_the_reference_streams() {
+    let mut streams = video_clip();
+    let mut english = audio(TsStreamType::Ac3Audio);
+    english.base.pid = Pid::new(0x1100);
+    english.base.set_language_code("eng");
+    streams.insert(0x1100, TsStream::Audio(english.clone()));
+
+    let mut file = TsStreamFile::new("00000.m2ts");
+    let mut scanned = video(TsStreamType::AvcVideo);
+    scanned.base.pid = Pid::new(0x1011);
+    scanned.base.is_vbr = true;
+    scanned.base.payload_bytes = 999;
+    scanned.encoding_profile = Some("High Profile 4.1".to_owned());
+    file.streams
+        .insert(0x1011, TsStream::Video(scanned.clone()));
+    let reference = ClipCandidate {
+        scanned: Some(&file),
+        ..candidate(&streams)
+    };
+    let mut playlist = playlist_with_angles(2);
+    resolve_streams(&mut playlist, &reference, false);
+
+    scanned.base.payload_bytes = 0;
+    let expected = BTreeMap::from([
+        (0x1011, TsStream::Video(scanned.clone())),
+        (0x1100, TsStream::Audio(english)),
+    ]);
+    assert_eq!(playlist.streams, expected);
+    let angle = |angle_index| {
+        let mut copy = scanned.clone();
+        copy.base.angle_index = angle_index;
+        BTreeMap::from([(0x1011, TsStream::Video(copy))])
+    };
+    assert_eq!(playlist.angle_streams, [angle(1), angle(2)]);
+}
+
+/// A stream file whose dependent view was found.
+fn scanned_with_mvc(interleaved: bool) -> TsStreamFile {
+    let mut file = TsStreamFile::new("00000.m2ts");
+    file.interleaved_name = interleaved.then(|| "00000.SSIF".to_owned());
+    file.streams.insert(MVC_PID, mvc_stream());
+    file
+}
+
+#[test]
+fn a_dependent_view_is_only_taken_from_an_interleaved_file() {
+    let streams = video_clip();
+    let resolved = |streams, file| {
+        let mut playlist = playlist_with_angles(0);
+        let reference = ClipCandidate {
+            scanned: Some(file),
+            ..candidate(streams)
+        };
+        resolve_streams(&mut playlist, &reference, false);
+        playlist.streams.remove(&MVC_PID)
+    };
+    let (interleaved, plain) = (scanned_with_mvc(true), scanned_with_mvc(false));
+    assert_eq!(resolved(&streams, &interleaved), Some(mvc_stream()));
+    assert_eq!(resolved(&streams, &plain), None);
+
+    // What the clip information lists under that PID stays.
+    let mut own = audio(TsStreamType::Ac3Audio);
+    own.base.pid = Pid::new(MVC_PID);
+    let own = TsStream::Audio(own);
+    let mut declared = streams.clone();
+    declared.insert(MVC_PID, own.clone());
+    assert_eq!(resolved(&declared, &interleaved), Some(own));
+}
+
+#[test]
+fn a_dependent_view_is_expected_of_a_clip_with_an_interleaved_file() {
+    let streams = video_clip();
+    let resolved = |has_interleaved_file, expects_mvc| {
+        let mut playlist = playlist_with_angles(1);
+        let reference = ClipCandidate {
+            has_interleaved_file,
+            ..candidate(&streams)
+        };
+        resolve_streams(&mut playlist, &reference, expects_mvc);
+        let angle = playlist.angle_streams[0].contains_key(&MVC_PID);
+        assert_eq!(playlist.streams.contains_key(&MVC_PID), angle);
+        playlist.streams.remove(&MVC_PID)
+    };
+    assert_eq!(resolved(true, true), Some(mvc_stream()));
+    assert_eq!(resolved(false, true), None);
+    assert_eq!(resolved(true, false), None);
+}
+
+#[test]
+fn an_expected_dependent_view_goes_when_the_file_has_none() {
+    let mvc = || BTreeMap::from([(MVC_PID, mvc_stream())]);
+    let keeps_mvc = |streams, scanned| {
+        let mut playlist = playlist_with_angles(1);
+        playlist.streams = mvc();
+        playlist.angle_streams = vec![mvc()];
+        let reference = ClipCandidate {
+            scanned,
+            ..candidate(streams)
+        };
+        remove_absent_mvc(&mut playlist, &reference);
+        let is_kept = !playlist.streams.is_empty();
+        assert_eq!(!playlist.angle_streams[0].is_empty(), is_kept);
+        is_kept
+    };
+    let nothing = BTreeMap::new();
+    let without = TsStreamFile::new("00000.m2ts");
+    let with = scanned_with_mvc(true);
+    assert!(!keeps_mvc(&nothing, Some(&without)));
+    assert!(keeps_mvc(&nothing, Some(&with)));
+    // The file could not be read.
+    assert!(keeps_mvc(&nothing, None));
+    // The clip information lists it.
+    assert!(keeps_mvc(&mvc(), Some(&without)));
+}
