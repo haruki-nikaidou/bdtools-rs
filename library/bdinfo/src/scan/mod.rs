@@ -302,3 +302,8 @@ fn scan_disc(
         playlists,
     })
 }
+
+#[cfg(test)]
+mod testing;
+#[cfg(test)]
+mod tests;

@@ -324,3 +324,6 @@ impl<R: Read> Read for CountingReader<'_, '_, R> {
         Ok(count)
     }
 }
+
+#[cfg(test)]
+mod tests;
