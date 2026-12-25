@@ -3,10 +3,17 @@
 //! Sizes called estimated come from the file system. Everything measured is 0
 //! until the packets of the stream files have been read.
 
-use crate::playlist::chapters::ChapterSummary;
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::error::BdError;
+use crate::playlist::chapters::{ChapterClip, ChapterSummary, walk_chapters};
 use crate::playlist::order::{self, PlaylistFilter};
+use crate::scan::metadata::{
+    self, ClipCandidate, DiscFiles, MVC_PID, ScanClip, ScanPlaylist, ScannedFiles,
+};
+use crate::scan::packets::ScannedStreams;
 use crate::scan::shortfall::{self, ShortStreamFile};
-use crate::stream::{Pid, TsStreamType};
+use crate::stream::{Pid, TsFrameRate, TsStream, TsStreamType};
 use crate::ts::{bytes_to_f64, packet_size, round_long};
 
 /// Printed below a list of playlists when one of them
@@ -354,6 +361,230 @@ fn rate_over(size: u64, seconds: f64) -> u64 {
     } else {
         0
     }
+}
+
+/// Summarizes `playlist`. The flag tells whether it has video with 25 or 50 frames
+/// per second.
+///
+/// Fails with [`BdError::MissingClipFile`] when a clip of the main angle has no
+/// clip information.
+pub(super) fn summarize(
+    playlist: &ScanPlaylist,
+    files: &DiscFiles,
+    scanned: &ScannedStreams,
+) -> Result<(PlaylistSummary, bool), BdError> {
+    let candidates = metadata::clip_candidates(playlist, files, scanned.described())?;
+    let reference = metadata::select_reference(&candidates);
+    let streams = reference
+        .as_ref()
+        .map_or_else(Vec::new, |reference| stream_rows(playlist, reference));
+
+    let mut total_length = 0.0;
+    let mut file_size: u64 = 0;
+    let mut interleaved_file_size: u64 = 0;
+    for clip in &playlist.stream_clips {
+        if clip.angle_index == 0 {
+            total_length += clip.length;
+        }
+        if let Some(&size) = files.stream_sizes.get(&clip.name) {
+            let interleaved = files.interleaved_size(&clip.name).unwrap_or(0);
+            file_size = file_size.saturating_add(size);
+            interleaved_file_size = interleaved_file_size.saturating_add(interleaved);
+        }
+    }
+    let summary = PlaylistSummary {
+        name: playlist.name.clone(),
+        total_length,
+        file_size,
+        interleaved_file_size,
+        chapter_count: playlist.chapters.len(),
+        stream_count: streams.iter().filter(|stream| !stream.ssif_only).count(),
+        angle_count: playlist.angle_count,
+        has_loops: has_loops(playlist),
+        streams,
+        clips: playlist
+            .stream_clips
+            .iter()
+            .map(|clip| summarize_clip(clip, playlist, files, &scanned.measured))
+            .collect(),
+        chapters: summarize_chapters(playlist, &scanned.measured, total_length),
+    };
+    let is_50hz = reference.is_some_and(|reference| has_50hz_video(reference.streams));
+    Ok((summary, is_50hz))
+}
+
+fn has_50hz_video(streams: &BTreeMap<u16, TsStream>) -> bool {
+    streams.values().any(|stream| match stream {
+        TsStream::Video(video) => matches!(
+            video.frame_rate(),
+            TsFrameRate::Framerate25 | TsFrameRate::Framerate50
+        ),
+        _ => false,
+    })
+}
+
+/// Whether two clips of the main angle start at the same place of the same file.
+fn has_loops(playlist: &ScanPlaylist) -> bool {
+    let mut seen = BTreeSet::new();
+    playlist
+        .stream_clips
+        .iter()
+        .filter(|clip| clip.angle_index == 0)
+        .any(|clip| !seen.insert((clip.name.as_str(), clip.time_in.to_bits())))
+}
+
+/// The streams of the reference clip, described by what was scanned of it, with the
+/// rates that `playlist` has counted.
+fn stream_rows(playlist: &ScanPlaylist, reference: &ClipCandidate<'_>) -> Vec<StreamSummary> {
+    let mut streams = reference.streams.clone();
+    if let Some(file) = reference.scanned {
+        metadata::merge_streams(&mut streams, &file.streams, |_| true);
+    }
+    // Captions are only known to the presented streams, which got them from the
+    // full pass.
+    metadata::merge_streams(&mut streams, &playlist.streams, metadata::is_graphics);
+    // A dependent view that the clip information does not list.
+    let ssif_only = match playlist.streams.get(&MVC_PID) {
+        Some(mvc) if !streams.contains_key(&MVC_PID) => {
+            streams.insert(MVC_PID, mvc.ts_clone());
+            Some(MVC_PID)
+        }
+        _ => None,
+    };
+
+    let mut rows = Vec::new();
+    for (pid, stream) in &streams {
+        let ssif_only = ssif_only == Some(*pid);
+        let row = |angle_index, counted: Option<&BTreeMap<u16, TsStream>>| StreamSummary {
+            angle_index,
+            is_hidden: !ssif_only && !playlist.playlist_streams.contains_key(pid),
+            ssif_only,
+            ..stream_row(stream, counted.and_then(|streams| streams.get(pid)))
+        };
+        rows.push(row(0, Some(&playlist.streams)));
+        if stream.base().is_video_stream() {
+            for angle_index in 1..=playlist.angle_count {
+                rows.push(row(
+                    angle_index,
+                    playlist.angle_streams.get(angle_index - 1),
+                ));
+            }
+        }
+    }
+    rows
+}
+
+/// Describes `stream` with the rates of `counted`, as a visible stream of the main
+/// angle.
+fn stream_row(stream: &TsStream, counted: Option<&TsStream>) -> StreamSummary {
+    let base = stream.base();
+    let (bitrate, active_bitrate) = counted.map_or((0, 0), |counted| {
+        let base = counted.base();
+        (base.bit_rate, base.active_bit_rate)
+    });
+    let mut row = StreamSummary {
+        pid: base.pid,
+        stream_type: base.stream_type,
+        codec_short_name: stream.codec_short_name().to_owned(),
+        codec_name: stream.codec_name().to_owned(),
+        codec_alt_name: stream.codec_alt_name(),
+        bitrate,
+        active_bitrate,
+        language_name: base.language_name.clone().unwrap_or_default(),
+        language_code: base.language_code().unwrap_or_default().to_owned(),
+        description: stream.description(),
+        full_description: stream.full_description(bitrate),
+        channel_description: String::new(),
+        sample_rate: 0,
+        bit_depth: 0,
+        channel_count: 0,
+        height: 0,
+        angle_index: 0,
+        is_hidden: false,
+        ssif_only: false,
+    };
+    match stream {
+        TsStream::Video(video) => row.height = video.height,
+        TsStream::Audio(audio) => {
+            row.channel_description = audio.channel_description();
+            row.sample_rate = audio.sample_rate;
+            row.bit_depth = audio.bit_depth;
+            row.channel_count = audio.channel_count;
+        }
+        TsStream::Graphics(_) | TsStream::Text(_) => {}
+    }
+    row
+}
+
+/// Summarizes a clip of `playlist` with the counts of its stream file.
+fn summarize_clip(
+    clip: &ScanClip,
+    playlist: &ScanPlaylist,
+    files: &DiscFiles,
+    measured: &ScannedFiles,
+) -> ClipSummary {
+    let file = measured.get(&clip.name);
+    let mut streams = Vec::new();
+    if let Some(file) = file {
+        for pid in &file.stream_order {
+            if let Some(stream) = file.streams.get(pid)
+                && playlist.streams.contains_key(pid)
+            {
+                streams.push(ClipStreamTally {
+                    pid: Pid::new(*pid),
+                    stream_type: stream.stream_type(),
+                    codec_short_name: stream.codec_short_name().to_owned(),
+                    payload_bytes: stream.base().payload_bytes,
+                    packet_count: stream.base().packet_count,
+                });
+            }
+        }
+    }
+    ClipSummary {
+        name: clip.name.clone(),
+        display_name: file
+            .map_or(clip.name.as_str(), |file| file.display_name())
+            .to_owned(),
+        file_size: files.stream_sizes.get(&clip.name).copied().unwrap_or(0),
+        interleaved_file_size: files.interleaved_size(&clip.name).unwrap_or(0),
+        angle_index: clip.angle_index,
+        relative_time_in: clip.relative_time_in,
+        length: clip.length,
+        measured: file.is_some(),
+        payload_bytes: clip.payload_bytes,
+        packet_count: clip.packet_count,
+        packet_seconds: clip.packet_seconds,
+        file_seconds: file.map_or(0.0, |file| file.length),
+        streams,
+    }
+}
+
+/// The statistics of the first presented video stream per chapter.
+fn summarize_chapters(
+    playlist: &ScanPlaylist,
+    measured: &ScannedFiles,
+    total_length: f64,
+) -> Vec<ChapterSummary> {
+    let video = playlist
+        .streams
+        .iter()
+        .find(|(_, stream)| stream.base().is_video_stream());
+    let frames_of = |clip: &ScanClip| {
+        let (pid, _) = video?;
+        let frames = measured.get(&clip.name)?.stream_diagnostics.get(pid)?;
+        Some(frames.as_slice())
+    };
+    let clips: Vec<ChapterClip<'_>> = playlist
+        .stream_clips
+        .iter()
+        .map(|clip| ChapterClip {
+            angle_index: clip.angle_index,
+            time_in: clip.time_in,
+            relative_time_in: clip.relative_time_in,
+            diagnostics: frames_of(clip),
+        })
+        .collect();
+    walk_chapters(&playlist.chapters, total_length, &clips)
 }
 
 /// Builds summaries for tests, with everything that is not an argument empty.

@@ -5,7 +5,7 @@
 //! a disc scan.
 
 mod index;
-mod layout;
+pub(crate) mod layout;
 mod meta;
 mod protection;
 mod structure;
@@ -25,19 +25,12 @@ pub(crate) struct Sink<'a> {
 
 impl<'a> Sink<'a> {
     /// A sink that ends the scan with the first failure.
-    #[allow(
-        dead_code,
-        reason = "called by the playlist scan, which does not exist yet"
-    )]
+    #[cfg(test)]
     pub(crate) fn strict() -> Self {
         Self { errors: None }
     }
 
     /// A sink that records failures in `errors` and lets the scan go on.
-    #[allow(
-        dead_code,
-        reason = "called by the playlist scan, which does not exist yet"
-    )]
     pub(crate) fn resilient(errors: &'a mut Vec<ScanError>) -> Self {
         Self {
             errors: Some(errors),
@@ -102,10 +95,6 @@ impl<'a> Sink<'a> {
 
 /// The findings of a scan that do not depend on playlists, and what the rest of
 /// the scan needs to go on.
-#[allow(
-    dead_code,
-    reason = "read by the playlist scan, which does not exist yet"
-)]
 #[derive(Debug)]
 pub(crate) struct DiscOverview {
     pub(crate) volume_label: String,
@@ -130,10 +119,6 @@ pub(crate) struct DiscOverview {
 /// A given `is_aacs_encrypted` is taken as it is instead of examining the largest
 /// stream files. The order of the reads decides the order of the recorded
 /// failures, which the report shows.
-#[allow(
-    dead_code,
-    reason = "called by the playlist scan, which does not exist yet"
-)]
 pub(crate) fn read_overview(
     fs: &dyn DiscFs,
     is_aacs_encrypted: Option<bool>,

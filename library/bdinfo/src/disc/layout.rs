@@ -92,10 +92,6 @@ impl Dir {
     }
 
     /// The sizes of the files of a kind by their names in upper case.
-    #[allow(
-        dead_code,
-        reason = "called by the playlist scan, which does not exist yet"
-    )]
     pub(crate) fn file_sizes(
         &self,
         fs: &dyn DiscFs,
@@ -249,15 +245,7 @@ impl BackupFiles {
 pub(crate) struct Backups {
     /// The files of `BACKUP` itself, among them `index.bdmv`.
     pub(crate) index: BackupFiles,
-    #[allow(
-        dead_code,
-        reason = "read by the playlist scan, which does not exist yet"
-    )]
     pub(crate) playlist: BackupFiles,
-    #[allow(
-        dead_code,
-        reason = "read by the playlist scan, which does not exist yet"
-    )]
     pub(crate) clipinf: BackupFiles,
 }
 
