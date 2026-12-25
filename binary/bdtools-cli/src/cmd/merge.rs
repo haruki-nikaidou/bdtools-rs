@@ -24,7 +24,7 @@ use crate::ordered::{Occurrence, occurrences};
 use crate::term::reporter::ConsoleReporter;
 
 /// The options for the next input, apart from those for its tracks.
-const FILE_OPTIONS: [&str; 16] = [
+const FILE_OPTIONS: [&str; 22] = [
     "audio_tracks",
     "video_tracks",
     "subtitle_tracks",
@@ -41,6 +41,12 @@ const FILE_OPTIONS: [&str; 16] = [
     "no_global_tags",
     "regenerate_track_uids",
     "chapter_sync",
+    "playlist",
+    "angle",
+    "keep_last_chapter",
+    "title_from_disc",
+    "attach_disc_cover",
+    "keep_dolby_vision_layers_separate",
 ];
 
 const ATTACHMENT_OPTIONS: [&str; 5] = [
@@ -261,6 +267,12 @@ fn set_file_option(
         "no_global_tags" => file.no_global_tags = true,
         "regenerate_track_uids" => file.regenerate_track_uids = true,
         "chapter_sync" => file.chapter_sync = Some(parse::sync(&args.chapter_sync[value])?),
+        "playlist" => file.playlist = Some(args.playlist[value].clone()),
+        "angle" => file.angle = args.angle[value],
+        "keep_last_chapter" => file.keep_last_chapter = true,
+        "title_from_disc" => file.title_from_disc = true,
+        "attach_disc_cover" => file.attach_disc_cover = true,
+        "keep_dolby_vision_layers_separate" => file.keep_dolby_vision_layers_separate = true,
         other => unreachable!("{other} is not in the list of file options"),
     }
     Ok(())
@@ -447,6 +459,40 @@ mod tests {
         assert_eq!(options.compression, Some(Compression::Zlib));
         assert_eq!(options.sync.expect("a sync").offset, -200_000_000);
         assert_eq!(job.global.title.as_deref(), Some("T"));
+    }
+
+    #[test]
+    fn disc_options_apply_to_the_next_input_only() {
+        let job = parse_job(&[
+            "--playlist",
+            "800",
+            "--angle",
+            "2",
+            "--keep-last-chapter",
+            "--title-from-disc",
+            "disc",
+            "--attach-disc-cover",
+            "--keep-dolby-vision-layers-separate",
+            "other",
+            "third",
+        ])
+        .expect("a job");
+        let files: Vec<&FileOptions> = job.inputs.iter().map(|input| &input.file).collect();
+        let first = FileOptions {
+            playlist: Some("800".to_owned()),
+            angle: 2,
+            keep_last_chapter: true,
+            title_from_disc: true,
+            ..FileOptions::default()
+        };
+        let second = FileOptions {
+            attach_disc_cover: true,
+            keep_dolby_vision_layers_separate: true,
+            ..FileOptions::default()
+        };
+        assert_eq!(files, [&first, &second, &FileOptions::default()]);
+        assert!(parse_job(&["--angle", "0", "disc"]).is_err());
+        assert!(parse_job(&["disc", "--playlist", "800"]).is_err());
     }
 
     #[test]

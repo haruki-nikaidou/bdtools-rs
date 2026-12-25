@@ -54,7 +54,7 @@ pub fn identify(
     let warnings = reporter.warnings;
     let (description, outcome) = match (opened, format) {
         (Ok(source), Format::Text) => {
-            let text = text::render(&name, source.container(), source.tracks(), None);
+            let text = text::render(&name, source.container(), source.tracks(), source.listing());
             (text, Outcome::Recognized)
         }
         (Ok(source), Format::Json) => {

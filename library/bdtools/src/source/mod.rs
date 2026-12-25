@@ -11,6 +11,7 @@ use std::path::Path;
 use bdinfo::vfs::{ReadSeek, is_iso_path};
 
 use crate::av::io::ConcatReader;
+use crate::bluray;
 use crate::context::Context;
 use crate::ebml::Element;
 use crate::error::Error;
@@ -105,6 +106,11 @@ pub trait Source {
 
     /// The bytes that were read and the size of the input.
     fn position(&self) -> (u64, u64);
+
+    /// A table of what can be chosen, for an input that offers a choice instead of tracks.
+    fn listing(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// What an input is opened for.
@@ -117,8 +123,9 @@ pub enum OpenPurpose {
 
 /// The kinds of input, in the order they are tried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InputKind {
-    Bluray,
+enum InputKind<'a> {
+    /// A disc or a playlist, which is always a single path.
+    Bluray(&'a Path),
     Matroska,
     /// Everything else is left to FFmpeg.
     Av,
@@ -132,7 +139,7 @@ pub fn open(
     reporter: &mut dyn Reporter,
 ) -> Result<Box<dyn Source>, Error> {
     match detect(input)? {
-        InputKind::Bluray => Err(unsupported(input, "Blu-ray discs and playlists")),
+        InputKind::Bluray(path) => bluray::open(path, &input.file, purpose, ctx.langs, reporter),
         InputKind::Matroska => match input.ffmpeg_only_flag() {
             Some(flag) => Err(Error::Unsupported(format!(
                 "{flag} needs the FFmpeg reader"
@@ -152,11 +159,11 @@ fn unsupported(input: &InputSpec, what: &str) -> Error {
     Error::Unsupported(format!("cannot read {}: {what}", names.join(" + ")))
 }
 
-fn detect(input: &InputSpec) -> Result<InputKind, Error> {
+fn detect(input: &InputSpec) -> Result<InputKind<'_>, Error> {
     if let [path] = &input.paths[..]
         && is_bluray(path)?
     {
-        return Ok(InputKind::Bluray);
+        return Ok(InputKind::Bluray(path));
     }
     match doc_type(open_reader(input)?)?.as_deref() {
         Some("matroska" | "webm") => Ok(InputKind::Matroska),

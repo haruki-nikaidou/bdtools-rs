@@ -307,15 +307,16 @@ fn files_in_pieces_are_read_as_one() {
 }
 
 #[test]
-fn other_kinds_of_input_are_unsupported_for_now() {
+fn inputs_that_cannot_be_opened_say_why() {
     let mpls = common::text_file("fake.MPLS", "MPLS0200");
     let iso = common::text_file("fake.iso", "");
     let directory = common::media_dir();
-    let media = [mpls, iso, directory, common::avc_aac_mp4()];
-    for path in &media {
+    for path in [&mpls, &iso, &directory] {
         let result = try_open(&input(path)).err();
-        assert!(matches!(result, Some(Error::Unsupported(_))), "{result:?}");
+        assert!(matches!(result, Some(Error::Disc(_))), "{result:?}");
     }
+    let result = try_open(&input(&common::avc_aac_mp4())).err();
+    assert!(matches!(result, Some(Error::Unsupported(_))), "{result:?}");
     let missing = try_open(&input(Path::new("no-such-file.mkv"))).err();
     assert!(matches!(missing, Some(Error::Io(_))), "{missing:?}");
 

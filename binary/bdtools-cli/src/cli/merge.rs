@@ -275,6 +275,30 @@ pub struct MergeArgs {
     #[arg(long, value_name = "D[,O[/P]]", allow_hyphen_values = true, help_heading = INPUT)]
     pub chapter_sync: Vec<String>,
 
+    /// The playlist of a Blu-ray disc to read, such as 00800
+    #[arg(long, value_name = "NAME", help_heading = INPUT)]
+    pub playlist: Vec<String>,
+
+    /// The camera angle to read, counted from 1
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..), help_heading = INPUT)]
+    pub angle: Vec<u8>,
+
+    /// Keep a chapter that starts within the last 5 seconds of a playlist
+    #[arg(long, num_args = 0, action = ArgAction::Append, default_missing_value = "true", help_heading = INPUT)]
+    pub keep_last_chapter: Vec<bool>,
+
+    /// Take the title from the disc
+    #[arg(long, num_args = 0, action = ArgAction::Append, default_missing_value = "true", help_heading = INPUT)]
+    pub title_from_disc: Vec<bool>,
+
+    /// Attach the largest cover image of the disc
+    #[arg(long, num_args = 0, action = ArgAction::Append, default_missing_value = "true", help_heading = INPUT)]
+    pub attach_disc_cover: Vec<bool>,
+
+    /// Copy the enhancement layer of Dolby Vision as a track of its own
+    #[arg(long, num_args = 0, action = ArgAction::Append, default_missing_value = "true", help_heading = INPUT)]
+    pub keep_dolby_vision_layers_separate: Vec<bool>,
+
     #[command(flatten)]
     pub track: TrackArgs,
 }
