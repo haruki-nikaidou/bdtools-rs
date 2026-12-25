@@ -89,3 +89,13 @@ pub(super) fn packet(data: impl Into<Vec<u8>>, time: i64) -> AvPacket {
         ..AvPacket::default()
     }
 }
+
+/// The units as a byte stream.
+pub(super) fn annexb(units: &[&[u8]]) -> Vec<u8> {
+    let mut data = Vec::new();
+    for unit in units {
+        data.extend_from_slice(&[0, 0, 0, 1]);
+        data.extend_from_slice(unit);
+    }
+    data
+}

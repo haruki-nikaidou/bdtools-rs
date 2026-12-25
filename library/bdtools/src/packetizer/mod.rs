@@ -10,7 +10,9 @@
 pub(crate) mod dovi;
 mod dvbsub;
 mod entry;
+mod h264;
 pub(crate) mod nal;
+mod order;
 mod passthrough;
 mod pgs;
 #[cfg(test)]
@@ -25,6 +27,7 @@ use ffmpeg_next::codec::packet::side_data::Type as SideData;
 use ffmpeg_next::codec::{Id, packet};
 use ffmpeg_next::media;
 
+use self::order::{Picture, Reorder};
 use crate::av::stream_info::AvStreamInfo;
 use crate::ebml::Element;
 use crate::error::Error;
@@ -141,7 +144,12 @@ impl<C: Codec> Packetizer for Track<C> {
 
     fn flush(&mut self) -> Result<(), Error> {
         self.out.lacks_duration = false;
-        self.codec.flush(&mut self.out)
+        self.codec.flush(&mut self.out)?;
+        if let Some(reorder) = &mut self.out.reorder {
+            reorder.flush();
+        }
+        self.out.queue_shown();
+        Ok(())
     }
 
     fn pop(&mut self) -> Option<(i64, Frame)> {
@@ -162,6 +170,8 @@ struct Output {
     offset: i64,
     /// The end of the previous frame without `offset`.
     next: Option<i64>,
+    /// Finds the presentation times when the packets have none.
+    reorder: Option<Reorder>,
     queue: VecDeque<(i64, Frame)>,
 }
 
@@ -183,6 +193,7 @@ impl Output {
             sample_rate: info.sample_rate,
             offset,
             next: None,
+            reorder: None,
             queue: VecDeque::new(),
         }
     }
@@ -197,6 +208,35 @@ impl Output {
 
     fn set_private(&mut self, private: Vec<u8>) {
         self.entry.set(Element::binary(ids::CODEC_PRIVATE, private));
+    }
+
+    /// Whether the packetizer must tell the order of the pictures. This depends on the first
+    /// packet.
+    fn is_reordering(&mut self, packet: &AvPacket) -> bool {
+        if self.next.is_none() && self.reorder.is_none() && packet.pts.is_none() {
+            let default_duration = track::default_duration(&self.entry).unwrap_or(0);
+            self.reorder = Some(Reorder::new(default_duration));
+        }
+        self.reorder.is_some()
+    }
+
+    /// Queues a frame like [`Output::push`], but later when the pictures are reordered.
+    fn push_picture(&mut self, packet: AvPacket, picture: Option<Picture>) {
+        match &mut self.reorder {
+            Some(reorder) => {
+                reorder.push(packet, picture);
+                self.queue_shown();
+            }
+            None => {
+                self.push(packet);
+            }
+        }
+    }
+
+    fn queue_shown(&mut self) {
+        while let Some(packet) = self.reorder.as_mut().and_then(Reorder::pop) {
+            self.push(packet);
+        }
     }
 
     /// Queues a frame with the times, flags and data of the packet and returns it for changes.
@@ -357,6 +397,7 @@ pub fn create(info: &AvStreamInfo, opts: &PacketizerOptions) -> Result<Box<dyn P
         _ => {}
     }
     match info.codec {
+        Id::H264 => h264::create(info, opts),
         Id::VP8 => passthrough::video(info, opts, "V_VP8", Vec::new()),
         Id::VP9 => passthrough::video(info, opts, "V_VP9", Vec::new()),
         Id::FFV1 => passthrough::video(info, opts, "V_FFV1", info.extradata.clone()),
