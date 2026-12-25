@@ -5,8 +5,8 @@
 //! outside the stored content is part of the contract, because scanners run on
 //! truncated access units and their results reach the report:
 //!
-//! - The buffer models a zero-filled stream of [`CAPACITY`] bytes. A byte past
-//!   the stored content reads as `0x00`, one at or past the capacity as `0xFF`.
+//! - The buffer models a zero-filled stream of 5 MiB. A byte past the stored
+//!   content reads as `0x00`, one at or past the end of the stream as `0xFF`.
 //! - `read_bits2`, `read_bits4` and `read_bits8` load a window of 2, 4 or 8 bytes
 //!   that starts at the current *byte*. Bits past that window are zero even when
 //!   the stream has more data, so a full-width read from an unaligned position
