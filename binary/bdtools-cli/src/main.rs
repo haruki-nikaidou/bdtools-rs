@@ -39,6 +39,7 @@ fn main() -> ExitCode {
     // matches, `matches.subcommand_matches("<name>")`, for `ordered::occurrences`.
     match cli.command {
         Command::Completions { shell } => completions(shell),
+        Command::Extract(args) => cmd::extract::run(args),
         Command::Info(args) => cmd::info::run(args),
         Command::Propedit(args) => {
             let matches = matches.subcommand_matches("propedit");

@@ -1,5 +1,6 @@
 //! The command line as clap types.
 
+pub mod extract;
 pub mod info;
 pub mod propedit;
 
@@ -40,6 +41,8 @@ pub enum Command {
         /// The shell to generate the script for
         shell: Shell,
     },
+    /// Extract parts of a Matroska file into other files
+    Extract(extract::ExtractArgs),
     /// Print the elements of a Matroska file
     Info(info::InfoArgs),
     /// Edit the headers of a Matroska file in place
