@@ -2,9 +2,11 @@
 //!
 //! The clip and playlist parsers describe a stream by its coded fields, from
 //! which [`coded_stream`] builds a [`TsStream`]. The demuxer adds counters and bit
-//! rates, and the codec scanners add what only the payload tells.
+//! rates, the codec scanners add what only the payload tells, and `describe`
+//! derives the texts of the report from all of it.
 
 mod audio;
+mod describe;
 mod graphics;
 mod types;
 mod video;
