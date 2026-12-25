@@ -1,11 +1,13 @@
 //! Language codes: ISO 639 codes and BCP 47 tags.
 
+mod elements;
 pub mod iso639;
 pub mod registry;
 
 use oxilangtag::LanguageTag;
 
 use crate::error::Error;
+pub(crate) use elements::complete_languages;
 use iso639::Iso639;
 use registry::{Registry, SubtagKind};
 

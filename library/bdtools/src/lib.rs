@@ -10,6 +10,7 @@ pub mod propedit;
 pub mod report;
 pub mod rng;
 pub mod segmentinfo;
+pub mod tags;
 pub mod text;
 pub mod time;
 pub mod xml;
