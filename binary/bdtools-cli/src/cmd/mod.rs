@@ -7,6 +7,10 @@ use std::process::ExitCode;
 use bdtools::error::Error;
 
 use crate::EXIT_ERROR;
+use crate::term::reporter::ConsoleReporter;
+
+/// The exit code of a run that finished but reported warnings.
+const EXIT_WARNINGS: u8 = 1;
 
 /// Prints an error as `Error: …` on stderr and returns the exit code.
 fn finish(result: Result<(), Error>) -> ExitCode {
@@ -16,5 +20,20 @@ fn finish(result: Result<(), Error>) -> ExitCode {
             eprintln!("Error: {err}");
             ExitCode::from(EXIT_ERROR)
         }
+    }
+}
+
+/// Closes a reported run: an error is printed through the reporter and exits
+/// with 2, a run with warnings exits with 1, a clean one with 0.
+#[expect(dead_code, reason = "used by the subcommands that report warnings")]
+fn finish_reported(result: Result<(), Error>, reporter: &mut ConsoleReporter) -> ExitCode {
+    reporter.finish();
+    match result {
+        Err(err) => {
+            reporter.error(&err.to_string());
+            ExitCode::from(EXIT_ERROR)
+        }
+        Ok(()) if reporter.warnings() > 0 => ExitCode::from(EXIT_WARNINGS),
+        Ok(()) => ExitCode::SUCCESS,
     }
 }

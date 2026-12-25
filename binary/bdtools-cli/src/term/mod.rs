@@ -2,3 +2,4 @@
 
 pub mod banner;
 pub mod caps;
+pub mod reporter;
