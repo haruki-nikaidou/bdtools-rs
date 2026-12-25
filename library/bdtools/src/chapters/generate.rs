@@ -39,9 +39,9 @@ impl GenerateMode {
 pub struct ChapterPoint<'a> {
     /// The start in nanoseconds.
     pub start: u64,
-    /// The appended file, if that is why the chapter exists.
+    /// The file that begins here, if that is why the chapter exists.
     pub file: Option<&'a Path>,
-    /// The title of the appended file.
+    /// The title of the file.
     pub title: Option<&'a str>,
 }
 

@@ -3,6 +3,7 @@
 //! [`merge`] prepares everything that can fail before it creates the output, then moves frames
 //! from the inputs to the output until all inputs end.
 
+mod append;
 mod interleave;
 mod metadata;
 mod naming;
@@ -12,22 +13,24 @@ mod split;
 mod sync;
 mod tracks;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::context::Context;
-use crate::ebml::Element;
 use crate::error::Error;
 use crate::matroska::schema::ids;
 use crate::matroska::track::TrackKind;
-use crate::matroska::writer::{Frame, WriterOptions, check_webm_tracks};
+use crate::matroska::writer::{Frame, OutTrack, WriterOptions, check_webm_tracks};
 use crate::report::Reporter;
 use crate::rng::UidSource;
 use crate::source::{self, OpenPurpose, Source, SourceTrack};
-use interleave::{Chain, Feed, Interleaver, Timed};
-use metadata::{CopiedTrack, InfoTemplate, MetadataSource};
-use options::{ChapterSplit, ClusterLength, GlobalOptions, InputSpec, MergeJob, SplitSpec};
+use append::Settings;
+use interleave::{Chain, Feed, Interleaver, Link, Timed};
+use metadata::{CopiedTrack, InfoTemplate, InputStart, Metadata, MetadataSource};
+use options::{
+    AppendMode, ChapterSplit, ClusterLength, GlobalOptions, InputSpec, MergeJob, SplitSpec,
+};
 use output::{OutputPlan, Outputs, StatisticsPlan, is_same};
 use split::{Part, Position, Splitter};
 use sync::Timeline;
@@ -109,13 +112,6 @@ impl Reporter for Monitor<'_> {
 
 /// Refuses jobs that cannot work, before anything is opened.
 fn check(job: &MergeJob) -> Result<(), Error> {
-    let unsupported = [(
-        "appending files",
-        !job.append_to.is_empty() || job.inputs.iter().any(|input| input.append),
-    )];
-    if let Some((what, _)) = unsupported.into_iter().find(|&(_, wanted)| wanted) {
-        return Err(Error::Unsupported(format!("{what} is not possible yet")));
-    }
     for input in &job.inputs {
         input.file.check()?;
         // The names of the parts of a split output are checked when they are known.
@@ -144,6 +140,17 @@ impl OpenInput {
             .find(|track| track.tid == tid)
             .expect("only tracks of the source are selected")
     }
+
+    /// Describes that a track is copied to the output track with the TrackUID `uid`.
+    fn copied(&self, track: &SourceTrack, uid: u64) -> CopiedTrack {
+        let language = track.language.as_ref();
+        CopiedTrack {
+            tid: track.tid,
+            source_uid: track.uid,
+            uid,
+            with_tags: self.spec.file.selects_track_tags(track.tid, language),
+        }
+    }
 }
 
 /// Everything that is known before the first frame.
@@ -154,6 +161,14 @@ struct Prepared {
     splitter: Option<Splitter>,
     /// The chain whose end ends the run.
     stop_after: Option<usize>,
+    /// The output track whose keyframes begin parts, and which generated chapters follow.
+    leader: usize,
+    /// The chain of that track.
+    leading_chain: usize,
+    /// The chain of every input.
+    chain_of: Vec<usize>,
+    /// Where the inputs begin, for generated chapters. The starts are not known yet.
+    inputs: Vec<InputStart>,
 }
 
 /// Opens the inputs and plans the output. `None` when the run has to stop.
@@ -162,6 +177,7 @@ fn prepare(
     ctx: &mut Context,
     monitor: &mut Monitor<'_>,
 ) -> Result<Option<Prepared>, Error> {
+    let chain_of = append::chains(job)?;
     let mut inputs = Vec::with_capacity(job.inputs.len());
     let mut selected = Vec::new();
     for (index, spec) in job.inputs.iter().enumerate() {
@@ -178,6 +194,9 @@ fn prepare(
             return Ok(None);
         }
     }
+    let (appended, mut selected): (Vec<_>, Vec<_>) = selected
+        .into_iter()
+        .partition(|track: &Selected| job.inputs[track.input].append);
     for (input, tid) in &job.track_order {
         let is_copied = |track: &Selected| track.input == *input && track.tid == *tid;
         if !selected.iter().any(is_copied) {
@@ -195,6 +214,8 @@ fn prepare(
     let mut out_tracks = Vec::with_capacity(selected.len());
     let mut track_uids = Vec::with_capacity(selected.len());
     let mut feeds: Vec<HashMap<u64, Feed>> = inputs.iter().map(|_| HashMap::new()).collect();
+    // The output track of every track of an input.
+    let mut places = HashMap::new();
     let mut copied: Vec<Vec<CopiedTrack>> = inputs.iter().map(|_| Vec::new()).collect();
     for (index, &Selected { input, tid, .. }) in selected.iter().enumerate() {
         let of = &inputs[input];
@@ -215,15 +236,8 @@ fn prepare(
             ctx.langs,
         ));
         track_uids.push(role.uid);
-        copied[input].push(CopiedTrack {
-            tid,
-            source_uid: track.uid,
-            uid: role.uid,
-            with_tags: of
-                .spec
-                .file
-                .selects_track_tags(tid, track.language.as_ref()),
-        });
+        copied[input].push(of.copied(track, role.uid));
+        places.insert((input, tid), index);
         let timeline = Timeline::load(track, &options)?;
         feeds[input].insert(tid, Feed::new(index, timeline));
         if job.global.verbose > 0 {
@@ -232,6 +246,12 @@ fn prepare(
                 of.name, track.codec_label, role.number
             ));
         }
+    }
+    let appended = append_tracks(job, &inputs, &appended, &out_tracks, &mut places)?;
+    for (Selected { input, tid, .. }, feed) in appended {
+        let of = &inputs[input];
+        copied[input].push(of.copied(of.track(tid), track_uids[feed.track]));
+        feeds[input].insert(tid, feed);
     }
     // Tracks may refer to each other.
     for (track, &Selected { input, .. }) in out_tracks.iter_mut().zip(&selected) {
@@ -253,6 +273,7 @@ fn prepare(
         .collect();
     let metadata = metadata::collect(job, &sources, ctx, monitor)?;
     let has_content = !metadata.chapters.children().is_empty()
+        || !metadata.appended_chapters.is_empty()
         || !metadata.tags.is_empty()
         || !metadata.attachments.is_empty();
     if out_tracks.is_empty() && !has_content {
@@ -270,10 +291,14 @@ fn prepare(
         return Ok(None);
     }
 
-    let splitter = job.split.as_ref().map(|spec| {
-        let leader = first_video.or(first_audio).unwrap_or(0);
-        splitter(job, spec, leader, &metadata.chapters, monitor)
-    });
+    let leader = first_video.or(first_audio).unwrap_or(0);
+    let leading_chain = selected
+        .get(leader)
+        .map_or(0, |track| chain_of[track.input]);
+    let splitter = job
+        .split
+        .as_ref()
+        .map(|spec| splitter(job, spec, leader, &metadata, monitor));
     let plan = OutputPlan {
         path: job.output.clone(),
         is_split: splitter.is_some(),
@@ -293,23 +318,83 @@ fn prepare(
             .collect(),
         global: job.global.clone(),
     };
-    let chains = inputs
-        .into_iter()
-        .zip(feeds)
-        .map(|(input, feeds)| Chain {
-            name: input.name,
-            source: input.source,
+    let starts = inputs.iter().map(|input| InputStart {
+        start: 0,
+        file: input.spec.paths.first().cloned().unwrap_or_default(),
+        title: input.source.container().title.clone(),
+    });
+    let starts = starts.collect();
+    let mut chains: Vec<Chain> = Vec::new();
+    for (input, (open, feeds)) in inputs.into_iter().zip(feeds).enumerate() {
+        chains.resize_with(chain_of[input] + 1, Chain::default);
+        chains[chain_of[input]].push(Link {
+            input,
+            name: open.name,
+            source: open.source,
             feeds,
-        })
-        .collect();
+        });
+    }
     Ok(Some(Prepared {
         chains,
-        outputs: Outputs::new(plan, info, metadata.chapters),
+        outputs: Outputs::new(plan, info, metadata.chapters, metadata.appended_chapters),
         splitter,
         stop_after: first_video
             .filter(|_| job.global.stop_after_video_ends)
-            .map(|index| selected[index].input),
+            .map(|index| chain_of[selected[index].input]),
+        leader,
+        leading_chain,
+        chain_of,
+        inputs: starts,
     }))
+}
+
+/// Finds the output tracks that the tracks of appended inputs go on in, and how their frames get
+/// there. `places` has the output tracks of the tracks before.
+fn append_tracks(
+    job: &MergeJob,
+    inputs: &[OpenInput],
+    appended: &[Selected],
+    out_tracks: &[OutTrack],
+    places: &mut HashMap<(usize, u64), usize>,
+) -> Result<Vec<(Selected, Feed)>, Error> {
+    let mut feeds: Vec<(Selected, Feed)> = Vec::with_capacity(appended.len());
+    // Output tracks with other codec settings in their frames than in their TrackEntry.
+    let mut changed = HashSet::new();
+    for &selected in appended {
+        let Selected { input, tid, kind } = selected;
+        let of = &inputs[input];
+        let track = of.track(tid);
+        let (dst_input, dst_tid) = append::destination(job, input, tid);
+        let refuse = |reason: &str| {
+            Error::Invalid(format!(
+                "track {tid} of {} cannot be appended to track {dst_tid} of {}: {reason}",
+                of.name, inputs[dst_input].name
+            ))
+        };
+        let Some(&place) = places.get(&(dst_input, dst_tid)) else {
+            return Err(refuse("that track is not copied"));
+        };
+        let is_taken =
+            |(other, feed): &(Selected, Feed)| other.input == input && feed.track == place;
+        if feeds.iter().any(is_taken) {
+            return Err(refuse("another track of the same input goes there"));
+        }
+        let entry = &out_tracks[place].entry;
+        let settings = append::compare(entry, &track.entry, changed.contains(&place))
+            .map_err(|reason| refuse(&reason))?;
+        let timeline = Timeline::load(track, &of.spec.track_options(tid))?;
+        let mut feed = Feed::new(place, timeline);
+        if let Settings::InFrames(settings) = settings {
+            changed.insert(place);
+            feed.settings = Some(settings);
+        }
+        // Subtitles say nothing about where an input ends.
+        feed.follows_track =
+            job.global.append_mode == AppendMode::Track && kind != TrackKind::Subtitle;
+        places.insert((input, tid), place);
+        feeds.push((selected, feed));
+    }
+    Ok(feeds)
 }
 
 fn open(
@@ -341,22 +426,21 @@ fn splitter(
     job: &MergeJob,
     spec: &SplitSpec,
     leader: usize,
-    chapters: &Element,
+    metadata: &Metadata,
     reporter: &mut dyn Reporter,
 ) -> Splitter {
-    let mut starts = Vec::new();
-    if let SplitSpec::Chapters(selection) = spec {
-        starts = split::chapter_starts(selection, chapters, 1);
-        let count = split::chapter_starts(&ChapterSplit::All, chapters, 1).len();
-        if let ChapterSplit::Numbers(numbers) = selection
-            && let Some(number) = numbers.iter().find(|&&number| number as usize > count)
-        {
+    if let SplitSpec::Chapters(ChapterSplit::Numbers(numbers)) = spec {
+        let later = metadata.appended_chapters.values();
+        let all = std::iter::once(&metadata.chapters).chain(later);
+        let count: usize = all.map(split::chapter_count).sum();
+        if let Some(number) = numbers.iter().find(|&&number| number as usize > count) {
             reporter.warn(&format!(
                 "the output cannot be split at chapter {number}: there are {count} chapters"
             ));
         }
     }
-    Splitter::new(spec, job.global.split_max_files, leader, starts)
+    let max_files = job.global.split_max_files;
+    Splitter::new(spec, max_files, leader, &metadata.chapters)
 }
 
 fn writer_options(job: &MergeJob, timestamp_scale: u64) -> WriterOptions {
@@ -390,15 +474,37 @@ fn run(
         mut outputs,
         mut splitter,
         stop_after,
+        leader,
+        leading_chain,
+        chain_of,
+        inputs,
     } = prepared;
     let mut frames = Interleaver::new(chains, monitor)?;
+    let first = chain_of.iter().position(|&chain| chain == leading_chain);
+    if let Some(first) = first {
+        outputs.begin_input(inputs[first].clone());
+    }
     if splitter.as_ref().is_none_or(Splitter::starts_with_file) {
         outputs.open(0, ctx)?;
     }
     // The frames of the next part.
     let mut waiting = Vec::new();
     while !monitor.should_stop() {
-        let Some(next) = frames.next(monitor)? else {
+        let next = frames.next(monitor)?;
+        for appended in frames.take_appended() {
+            let input = appended.input;
+            let start = appended.start(leader);
+            if let Some(chapters) = outputs.add_chapters(input, start)
+                && let Some(splitter) = &mut splitter
+            {
+                splitter.add_chapters(&chapters);
+            }
+            if chain_of[input] == leading_chain {
+                let input = inputs[input].clone();
+                outputs.begin_input(InputStart { start, ..input });
+            }
+        }
+        let Some(next) = next else {
             break;
         };
         match &mut splitter {

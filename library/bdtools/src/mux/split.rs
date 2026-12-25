@@ -83,6 +83,13 @@ enum Rule {
     Timestamps(VecDeque<u64>),
     /// Like `Timestamps`, with frame numbers.
     Frames(VecDeque<u64>),
+    /// Like `Timestamps`, with the start times of chapters.
+    Chapters {
+        selection: ChapterSplit,
+        /// The number of chapters that are known.
+        count: usize,
+        starts: VecDeque<u64>,
+    },
     Ranges {
         ranges: Vec<PartRange>,
         unit: Unit,
@@ -100,13 +107,12 @@ enum Unit {
 }
 
 impl Splitter {
-    /// `chapters` are the start times of the chapters that `spec` selects, see
-    /// [`chapter_starts`].
+    /// `chapters` is the Chapters element that is known so far.
     pub fn new(
         spec: &SplitSpec,
         max_files: Option<u32>,
         leader: usize,
-        chapters: Vec<u64>,
+        chapters: &Element,
     ) -> Self {
         let ranges = |ranges: &[PartRange], unit| {
             // Nothing is in front of these positions.
@@ -129,7 +135,11 @@ impl Splitter {
             SplitSpec::Duration(duration) => Rule::Duration(*duration),
             SplitSpec::Timestamps(times) => Rule::Timestamps(times.iter().copied().collect()),
             SplitSpec::Frames(numbers) => Rule::Frames(numbers.iter().copied().collect()),
-            SplitSpec::Chapters(_) => Rule::Timestamps(chapters.into()),
+            SplitSpec::Chapters(selection) => Rule::Chapters {
+                selection: selection.clone(),
+                count: 0,
+                starts: VecDeque::new(),
+            },
             SplitSpec::Parts(parts) => ranges(parts, Unit::Time),
             SplitSpec::PartsFrames(parts) => ranges(parts, Unit::Frames),
         };
@@ -145,12 +155,26 @@ impl Splitter {
         if splitter.starts_with_file() {
             splitter.files_left -= 1;
         }
+        splitter.add_chapters(chapters);
         splitter
     }
 
     /// Whether the first frames are kept.
     pub fn starts_with_file(&self) -> bool {
         !matches!(self.rule, Rule::Ranges { current: None, .. })
+    }
+
+    /// Adds chapters that became known later. They are behind the ones before.
+    pub fn add_chapters(&mut self, chapters: &Element) {
+        if let Rule::Chapters {
+            selection,
+            count,
+            starts,
+        } = &mut self.rule
+        {
+            starts.extend(chapter_starts(selection, chapters, *count + 1));
+            *count += chapter_count(chapters);
+        }
     }
 
     /// Places the next frame. `file_size` tells the size of the file that the frame would go to if
@@ -208,7 +232,7 @@ impl Splitter {
         let split = match &mut self.rule {
             Rule::Size(size) => may_split && file_size() >= *size,
             Rule::Duration(duration) => timestamp.saturating_sub(self.file_start) >= *duration,
-            Rule::Timestamps(times) => {
+            Rule::Timestamps(times) | Rule::Chapters { starts: times, .. } => {
                 // The start is not a place to split.
                 while times.front() == Some(&0) {
                     times.pop_front();
@@ -265,11 +289,7 @@ fn take_reached(points: &mut VecDeque<u64>, position: u64) -> bool {
 
 /// The start times of the chapters that `selection` names, ascending. Only the chapters on the top
 /// level of all editions count. The first one of `chapters` has the number `first_number`.
-pub(super) fn chapter_starts(
-    selection: &ChapterSplit,
-    chapters: &Element,
-    first_number: usize,
-) -> Vec<u64> {
+fn chapter_starts(selection: &ChapterSplit, chapters: &Element, first_number: usize) -> Vec<u64> {
     let mut starts: Vec<u64> = editions(chapters)
         .flat_map(atoms)
         .filter_map(time_start)
@@ -285,9 +305,15 @@ pub(super) fn chapter_starts(
         .collect()
 }
 
+/// The number of chapters on the top level of all editions.
+pub(super) fn chapter_count(chapters: &Element) -> usize {
+    editions(chapters).flat_map(atoms).count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::matroska::schema::ids;
 
     const S: u64 = 1_000_000_000;
 
@@ -319,7 +345,7 @@ mod tests {
     }
 
     fn starts(spec: &SplitSpec, max_files: Option<u32>) -> Vec<u64> {
-        let mut splitter = Splitter::new(spec, max_files, 0, vec![0, 3 * S, 4 * S]);
+        let mut splitter = Splitter::new(spec, max_files, 0, &chapters(&[&[0, 3 * S, 4 * S]]));
         assert!(splitter.starts_with_file());
         let parts = parts(&mut splitter, 10, 100);
         assert!(parts.iter().all(|&(_, target)| target == Target::NewFile));
@@ -338,15 +364,15 @@ mod tests {
         assert_eq!(starts(&SplitSpec::Timestamps(times), None), [2, 3, 7]);
         // The first frame has the number 1.
         assert_eq!(starts(&SplitSpec::Frames(vec![1, 4]), None), [1, 3]);
-        let chapters = SplitSpec::Chapters(ChapterSplit::All);
-        assert_eq!(starts(&chapters, None), [3, 4]);
+        let spec = SplitSpec::Chapters(ChapterSplit::All);
+        assert_eq!(starts(&spec, None), [3, 4]);
     }
 
     #[test]
     fn the_last_file_takes_the_rest() {
         assert_eq!(starts(&SplitSpec::Duration(S), Some(3)), [1, 2]);
         let ranges = vec![range(0, 2, false), range(4, 6, false), range(8, 9, false)];
-        let mut splitter = Splitter::new(&SplitSpec::Parts(ranges), Some(2), 0, vec![]);
+        let mut splitter = Splitter::new(&SplitSpec::Parts(ranges), Some(2), 0, &chapters(&[]));
         assert_eq!(
             parts(&mut splitter, 10, 1),
             [
@@ -370,7 +396,7 @@ mod tests {
     #[test]
     fn ranges_are_kept_and_joined() {
         let ranges = vec![range(1, 2, false), range(2, 3, false), range(5, 6, true)];
-        let mut splitter = Splitter::new(&SplitSpec::Parts(ranges), None, 0, vec![]);
+        let mut splitter = Splitter::new(&SplitSpec::Parts(ranges), None, 0, &chapters(&[]));
         assert!(!splitter.starts_with_file());
         assert_eq!(
             parts(&mut splitter, 8, 1),
@@ -386,7 +412,7 @@ mod tests {
         let mut second = range(2, 3, false);
         second.start = Some(2 * S + 1);
         let ranges = vec![range(0, 1, false), second, range(5, 6, true)];
-        let mut splitter = Splitter::new(&SplitSpec::Parts(ranges), None, 0, vec![]);
+        let mut splitter = Splitter::new(&SplitSpec::Parts(ranges), None, 0, &chapters(&[]));
         assert_eq!(
             parts(&mut splitter, 6, 1),
             [(1, Target::Nothing), (5, Target::NewFile)]
@@ -407,7 +433,7 @@ mod tests {
                 join_previous: true,
             },
         ];
-        let mut splitter = Splitter::new(&SplitSpec::PartsFrames(ranges), None, 0, vec![]);
+        let mut splitter = Splitter::new(&SplitSpec::PartsFrames(ranges), None, 0, &chapters(&[]));
         assert!(splitter.starts_with_file());
         assert_eq!(
             parts(&mut splitter, 8, 1),
@@ -417,7 +443,7 @@ mod tests {
 
     #[test]
     fn frames_are_divided_by_time_until_the_part_is_settled() {
-        let mut splitter = Splitter::new(&SplitSpec::Duration(2 * S), None, 1, vec![]);
+        let mut splitter = Splitter::new(&SplitSpec::Duration(2 * S), None, 1, &chapters(&[]));
         let mut route = |frame: Position| {
             let route = splitter.route(&frame, || 0);
             let switches = [route.switch_before, route.switch_after];
@@ -447,23 +473,32 @@ mod tests {
         assert_eq!(splitter.take_next().unwrap().start, 4 * S + 20);
     }
 
-    #[test]
-    fn chapters_are_numbered_across_editions() {
-        use crate::matroska::schema::ids;
-        let atom = |start, nested| {
+    /// Chapters that begin at the given times, by edition. All have a nested one.
+    fn chapters(editions: &[&[u64]]) -> Element {
+        let atom = |&start: &u64| {
             let start = Element::uint(ids::CHAPTER_TIME_START, start);
-            Element::master(ids::CHAPTER_ATOM, [vec![start], nested].concat())
+            let nested = Element::master(ids::CHAPTER_ATOM, vec![start.clone()]);
+            Element::master(ids::CHAPTER_ATOM, vec![start, nested])
         };
-        let nested = vec![atom(6, vec![])];
-        let editions = [
-            vec![atom(0, vec![]), atom(5, nested)],
-            vec![atom(3, vec![])],
-        ];
-        let editions = editions.map(|atoms| Element::master(ids::EDITION_ENTRY, atoms));
-        let chapters = Element::master(ids::CHAPTERS, editions.to_vec());
-        let starts = |selection, first| chapter_starts(&selection, &chapters, first);
-        assert_eq!(starts(ChapterSplit::All, 1), [0, 3, 5]);
-        assert_eq!(starts(ChapterSplit::Numbers(vec![2, 9]), 1), [3]);
-        assert_eq!(starts(ChapterSplit::Numbers(vec![2, 9]), 7), [5]);
+        let edition = |starts: &&[u64]| {
+            Element::master(ids::EDITION_ENTRY, starts.iter().map(atom).collect())
+        };
+        Element::master(ids::CHAPTERS, editions.iter().map(edition).collect())
+    }
+
+    #[test]
+    fn chapters_are_numbered_across_editions_and_inputs() {
+        let known = chapters(&[&[0, 5 * S], &[3 * S]]);
+        assert_eq!(chapter_count(&known), 3);
+        let selected = |numbers: &[u32]| {
+            let spec = SplitSpec::Chapters(ChapterSplit::Numbers(numbers.to_vec()));
+            let mut splitter = Splitter::new(&spec, None, 0, &known);
+            splitter.add_chapters(&chapters(&[&[6 * S, 8 * S]]));
+            let parts = parts(&mut splitter, 10, 1);
+            parts.into_iter().map(|part| part.0).collect::<Vec<_>>()
+        };
+        assert_eq!(selected(&[1, 2, 9]), [3]);
+        assert_eq!(selected(&[3, 5]), [5, 8]);
+        assert_eq!(selected(&[4]), [6]);
     }
 }

@@ -637,9 +637,8 @@ fn wrong_usage_exits_with_2() {
         &["--split", "nonsense", source],
         &["+", source],
         &[],
-        // Not possible yet.
-        &[source, "+", source],
-        &["[", source, source, "]"],
+        // The second one has no tracks to go on in.
+        &["-A", source, "+", source],
         // Not a file.
         &["no-such-file.mkv"],
     ] {

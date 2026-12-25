@@ -1,14 +1,14 @@
 //! The output files: what they have in common, one of them, and the changes from one to the next.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use super::metadata::{InfoTemplate, generated_chapters};
+use super::metadata::{InfoTemplate, InputStart, generated_chapters};
 use super::naming;
 use super::options::{AttachmentScope, GlobalOptions};
 use super::split::{Part, Target};
-use crate::chapters::ops::{clip, cut_out};
+use crate::chapters::ops::{clip, cut_out, shift_scale};
 use crate::context::Context;
 use crate::ebml::{Element, encoded_len};
 use crate::error::Error;
@@ -55,6 +55,8 @@ struct OutputFile {
     writer: SegmentWriter<File>,
     /// The Info it was created with.
     info: Element,
+    /// The chapters are in front of the frames already.
+    has_chapters: bool,
     statistics: Vec<TrackStatistics>,
 }
 
@@ -85,6 +87,7 @@ impl OutputFile {
             tags_reserve: plan.tags_reserve(),
             ..plan.writer.clone()
         };
+        let has_chapters = chapters.is_some();
         let out = File::create(&path).map_err(|err| named(&err, "create", &path))?;
         let writer = SegmentWriter::create(
             out,
@@ -99,6 +102,7 @@ impl OutputFile {
             path,
             writer,
             info,
+            has_chapters,
             statistics: vec![TrackStatistics::default(); plan.tracks.len()],
         })
     }
@@ -196,6 +200,10 @@ pub(super) struct Outputs {
     info: InfoTemplate,
     /// A Chapters element with the times of the inputs, maybe without children.
     chapters: Element,
+    /// The chapters of inputs that were not reached yet, with the times of the input.
+    later_chapters: BTreeMap<usize, Element>,
+    /// The inputs that were reached in the chain that generated chapters are for.
+    inputs: Vec<InputStart>,
     current: Option<(OutputFile, Extent)>,
     files: Vec<PathBuf>,
     /// Tracks with a frame that did not fit into the file it came to.
@@ -203,15 +211,37 @@ pub(super) struct Outputs {
 }
 
 impl Outputs {
-    pub fn new(plan: OutputPlan, info: InfoTemplate, chapters: Element) -> Self {
+    pub fn new(
+        plan: OutputPlan,
+        info: InfoTemplate,
+        chapters: Element,
+        later_chapters: BTreeMap<usize, Element>,
+    ) -> Self {
         Self {
             plan,
             info,
             chapters,
+            later_chapters,
+            inputs: Vec::new(),
             current: None,
             files: Vec::new(),
             dropped: HashSet::new(),
         }
+    }
+
+    /// Moves the chapters of an appended input to where it begins and returns them.
+    pub fn add_chapters(&mut self, input: usize, start: u64) -> Option<Element> {
+        let chapters = self.later_chapters.remove(&input)?;
+        let start = i64::try_from(start).unwrap_or(i64::MAX);
+        let chapters = shift_scale(chapters, start, 1, 1);
+        let all = self.chapters.children_mut();
+        all.extend_from_slice(chapters.children());
+        Some(chapters)
+    }
+
+    /// Notes where an input begins, for generated chapters.
+    pub fn begin_input(&mut self, input: InputStart) {
+        self.inputs.push(input);
     }
 
     /// Whether timestamps begin at 0 in every file. Linked files are one timeline.
@@ -228,13 +258,20 @@ impl Outputs {
             self.plan.path.clone()
         };
         // What is only known at the end is written there, as there is one Chapters element.
-        let is_known = self.plan.global.generate_chapters.is_none();
-        let (chapters, reserve) = if self.chapters.children().is_empty() || !is_known {
+        let will_be_generated = self.plan.global.generate_chapters.is_some();
+        let (chapters, reserve) = if will_be_generated {
             (None, None)
         } else if self.plan.is_split {
-            (None, Some(encoded_len(&self.chapters) + RESERVE_MARGIN))
-        } else {
+            let all = std::iter::once(&self.chapters).chain(self.later_chapters.values());
+            let len = all
+                .filter(|chapters| !chapters.children().is_empty())
+                .map(encoded_len)
+                .reduce(|sum, len| sum + len);
+            (None, len.map(|len| len + RESERVE_MARGIN))
+        } else if self.later_chapters.is_empty() {
             (Some(self.chapters.clone()), None)
+        } else {
+            (None, None)
         };
         let info = self.info.info(file, ctx);
         let output = OutputFile::create(path, &self.plan, file, info, chapters, reserve)?;
@@ -318,23 +355,35 @@ impl Outputs {
         };
         self.info.complete(&mut file.info, next_start.is_none());
         let end = extent.paused.or(next_start);
-        let mut chapters = None;
-        if let Some(mode) = self.plan.global.generate_chapters {
-            let duration = end.unwrap_or(file.duration() + extent.shift);
-            let mut all = self.chapters.clone();
-            let mut generated = generated_chapters(mode, duration, &self.plan.global, ctx)?;
-            all.children_mut().append(generated.children_mut());
-            chapters = Some(all);
-        } else if self.plan.is_split {
-            chapters = Some(self.chapters.clone());
-        }
-        if self.plan.is_split {
-            let rebases = self.rebases();
-            chapters = chapters.map(|chapters| extent.chapters(chapters, end, rebases));
-        }
+        let chapters = self.late_chapters(&file, &extent, end, ctx)?;
         let path = file.finish(&self.plan, chapters)?;
         self.files.push(path);
         Ok(())
+    }
+
+    /// The chapters that a file gets when it is completed; `None` when it has them already.
+    fn late_chapters(
+        &self,
+        file: &OutputFile,
+        extent: &Extent,
+        end: Option<u64>,
+        ctx: &mut Context,
+    ) -> Result<Option<Element>, Error> {
+        if file.has_chapters {
+            return Ok(None);
+        }
+        let global = &self.plan.global;
+        let mut chapters = self.chapters.clone();
+        if let Some(mode) = global.generate_chapters {
+            let duration = end.unwrap_or(file.duration() + extent.shift);
+            let mut generated = generated_chapters(mode, duration, &self.inputs, global, ctx)?;
+            chapters.children_mut().append(generated.children_mut());
+        }
+        Ok(Some(if self.plan.is_split {
+            extent.chapters(chapters, end, self.rebases())
+        } else {
+            chapters
+        }))
     }
 
     /// Completes the last file and returns all of them.

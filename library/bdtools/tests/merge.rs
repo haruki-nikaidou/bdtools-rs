@@ -320,29 +320,29 @@ fn jobs_that_cannot_work_are_refused_before_there_is_an_output() {
         assert!(!output.ends_with("refused.mkv") || !output.exists());
         error
     };
-    let unsupported: [fn(&mut MergeJob); 2] = [
-        |job| {
-            let mut second = job.inputs[0].clone();
-            second.append = true;
-            job.inputs.push(second);
-        },
+    let invalid: [fn(&mut MergeJob); 6] = [
+        |job| job.inputs.clear(),
+        |job| job.output.clone_from(&job.inputs[0].paths[0]),
+        // AVC is not part of WebM.
+        |job| job.global.webm = true,
+        // Nothing is in front of it.
+        |job| job.inputs[0].append = true,
+        // The input is not appended.
         |job| {
             job.append_to.push(AppendMapping {
-                src_input: 1,
+                src_input: 0,
                 src_tid: 0,
                 dst_input: 0,
                 dst_tid: 0,
             });
         },
-    ];
-    for change in unsupported {
-        assert!(matches!(refuse(change), Error::Unsupported(_)));
-    }
-    let invalid: [fn(&mut MergeJob); 3] = [
-        |job| job.inputs.clear(),
-        |job| job.output.clone_from(&job.inputs[0].paths[0]),
-        // AVC is not part of WebM.
-        |job| job.global.webm = true,
+        // The audio of the second input has nothing to go on after.
+        |job| {
+            let mut second = job.inputs[0].clone();
+            second.append = true;
+            job.inputs[0].file.no_audio = true;
+            job.inputs.push(second);
+        },
     ];
     for change in invalid {
         assert!(matches!(refuse(change), Error::Invalid(_)));

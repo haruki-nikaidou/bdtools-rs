@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use super::append::ParameterSets;
 use super::sync::Timeline;
 use crate::error::Error;
 use crate::matroska::writer::Frame;
@@ -13,8 +14,13 @@ pub(super) struct Feed {
     /// The index of the output track.
     pub track: usize,
     pub timeline: Timeline,
+    /// An appended track begins where its output track ends, instead of where all tracks of the
+    /// input before end.
+    pub follows_track: bool,
+    /// Goes into the frames, when the TrackEntry has other settings.
+    pub settings: Option<ParameterSets>,
     /// A frame in front of the start was dropped.
-    pub dropped: bool,
+    dropped: bool,
 }
 
 impl Feed {
@@ -22,18 +28,49 @@ impl Feed {
         Self {
             track,
             timeline,
+            follows_track: false,
+            settings: None,
             dropped: false,
         }
     }
 }
 
 /// An input that is being read.
-pub(super) struct Chain {
+pub(super) struct Link {
+    /// The index of the input in the job.
+    pub input: usize,
     /// The input in messages.
     pub name: String,
     pub source: Box<dyn Source>,
     /// By track ID. The source delivers no other tracks.
     pub feeds: HashMap<u64, Feed>,
+}
+
+/// An input and those that are appended to it.
+#[derive(Default)]
+pub(super) struct Chain {
+    links: Vec<Link>,
+    /// The index of the input that is being read.
+    current: usize,
+    /// The ends of the output tracks so far, in nanoseconds.
+    ends: HashMap<usize, u64>,
+}
+
+/// An input that was reached and goes on after another one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Appended {
+    pub input: usize,
+    /// Where the inputs before it end, in nanoseconds.
+    end: u64,
+    /// Where its tracks begin, if that is not the same, by output track.
+    track_starts: HashMap<usize, u64>,
+}
+
+impl Appended {
+    /// Where the input begins for something that goes with an output track.
+    pub fn start(&self, track: usize) -> u64 {
+        self.track_starts.get(&track).copied().unwrap_or(self.end)
+    }
 }
 
 /// A frame for the output with the time that decides its place.
@@ -47,6 +84,7 @@ pub(super) struct Timed {
 pub(super) struct Interleaver {
     chains: Vec<Chain>,
     pending: Vec<Option<Timed>>,
+    appended: Vec<Appended>,
 }
 
 impl Interleaver {
@@ -54,9 +92,11 @@ impl Interleaver {
         let mut interleaver = Self {
             pending: Vec::with_capacity(chains.len()),
             chains,
+            appended: Vec::new(),
         };
         for chain in &mut interleaver.chains {
-            interleaver.pending.push(chain.next(reporter)?);
+            let first = chain.next(&mut interleaver.appended, reporter)?;
+            interleaver.pending.push(first);
         }
         Ok(interleaver)
     }
@@ -68,8 +108,14 @@ impl Interleaver {
         let Some((_, index)) = times.min() else {
             return Ok(None);
         };
-        let next = self.chains[index].next(reporter)?;
+        let next = self.chains[index].next(&mut self.appended, reporter)?;
         Ok(std::mem::replace(&mut self.pending[index], next))
+    }
+
+    /// The appended inputs that were reached since the last call. None of their frames was handed
+    /// out yet.
+    pub fn take_appended(&mut self) -> Vec<Appended> {
+        std::mem::take(&mut self.appended)
     }
 
     /// Whether all frames of a chain were handed out.
@@ -79,14 +125,71 @@ impl Interleaver {
 
     /// The bytes that were read and the size of all inputs.
     pub fn position(&self) -> (u64, u64) {
-        let positions = self.chains.iter().map(|chain| chain.source.position());
-        positions.fold((0, 0), |(done, total), (chain_done, chain_total)| {
-            (done + chain_done, total + chain_total)
+        let links = self.chains.iter().flat_map(|chain| &chain.links);
+        let positions = links.map(|link| link.source.position());
+        positions.fold((0, 0), |(done, total), (link_done, link_total)| {
+            (done + link_done, total + link_total)
         })
     }
 }
 
 impl Chain {
+    /// Adds an input after the ones that are there.
+    pub fn push(&mut self, link: Link) {
+        self.links.push(link);
+    }
+
+    /// The next frame. Reports the inputs that begin.
+    fn next(
+        &mut self,
+        appended: &mut Vec<Appended>,
+        reporter: &mut dyn Reporter,
+    ) -> Result<Option<Timed>, Error> {
+        while let Some(link) = self.links.get_mut(self.current) {
+            if let Some(next) = link.next(reporter)? {
+                let frame = &next.frame;
+                // Only frames from the start on are handed out.
+                let start = u64::try_from(frame.timestamp).unwrap_or(0);
+                let end = self.ends.entry(frame.track).or_default();
+                *end = (*end).max(start.saturating_add(frame.duration.unwrap_or(0)));
+                return Ok(Some(next));
+            }
+            self.current += 1;
+            appended.extend(self.begin_link());
+        }
+        Ok(None)
+    }
+
+    /// Places the input that has become the current one after those before.
+    fn begin_link(&mut self) -> Option<Appended> {
+        let (before, rest) = self.links.split_at_mut(self.current);
+        let (before, link) = (before.last_mut()?, rest.first_mut()?);
+        let end = self.ends.values().copied().max().unwrap_or(0);
+        let mut track_starts = HashMap::new();
+        for feed in link.feeds.values_mut() {
+            let track_end = self.ends.get(&feed.track).copied();
+            let start = match track_end.filter(|_| feed.follows_track) {
+                Some(track_end) => {
+                    track_starts.insert(feed.track, track_end);
+                    track_end
+                }
+                None => end,
+            };
+            let mut others = before.feeds.values_mut();
+            match others.find(|other| other.track == feed.track) {
+                Some(other) => feed.timeline.follow(&mut other.timeline, start),
+                None => feed.timeline.follow(&mut Timeline::default(), start),
+            }
+        }
+        Some(Appended {
+            input: link.input,
+            end,
+            track_starts,
+        })
+    }
+}
+
+impl Link {
     /// The next frame that is not in front of the start of the output.
     fn next(&mut self, reporter: &mut dyn Reporter) -> Result<Option<Timed>, Error> {
         loop {
@@ -119,6 +222,9 @@ impl Chain {
                 continue;
             }
             next.frame.track = feed.track;
+            if let Some(settings) = &feed.settings {
+                settings.apply(&mut next.frame)?;
+            }
             return Ok(Some(Timed {
                 // Frames that move keep their distance to the frames of other inputs.
                 sort_ts: next.sort_ts.saturating_add(moved),
@@ -190,6 +296,12 @@ mod tests {
     /// The tracks 0 and 1 of the source become the output tracks `first` and `first + 1`. `sync`
     /// is for track 1.
     fn chain(first: usize, frames: Vec<(u64, i64)>, sync: &str, error: Option<Error>) -> Chain {
+        let mut chain = Chain::default();
+        chain.push(link(first, frames, sync, error));
+        chain
+    }
+
+    fn link(first: usize, frames: Vec<(u64, i64)>, sync: &str, error: Option<Error>) -> Link {
         let track = SourceTrack {
             tid: 1,
             kind: crate::matroska::track::TrackKind::Audio,
@@ -208,7 +320,8 @@ mod tests {
             ..TrackOptions::default()
         };
         let synced = Timeline::load(&track, &options).unwrap();
-        Chain {
+        Link {
+            input: first,
             name: format!("input {first}"),
             source: Box::new(Script {
                 frames: frames.into_iter(),
@@ -277,5 +390,54 @@ mod tests {
         let cancelled = chain(0, vec![], "0", Some(Error::Cancelled));
         let result = Interleaver::new(vec![cancelled], &mut Warnings::default());
         assert!(matches!(result, Err(Error::Cancelled)));
+    }
+
+    /// Three links with the output tracks 0 and 1. The frames last 0 ns, so a track ends with its
+    /// last timestamp.
+    fn appended_links(follows_track: bool) -> Chain {
+        let mut chain = Chain::default();
+        for (input, frames) in [
+            vec![(0, 0), (1, 5), (0, 10), (1, 25)],
+            vec![],
+            vec![(0, 0), (1, 1), (0, 2)],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut link = link(0, frames, "0", None);
+            link.input = input;
+            for feed in link.feeds.values_mut() {
+                feed.follows_track = follows_track;
+            }
+            chain.push(link);
+        }
+        chain
+    }
+
+    #[test]
+    fn appended_inputs_begin_where_the_ones_before_end() {
+        for (follows_track, expected, starts) in [
+            (false, [(0, 25), (1, 26), (0, 27)], [25, 25]),
+            (true, [(0, 10), (1, 26), (0, 12)], [10, 25]),
+        ] {
+            let mut warnings = Warnings::default();
+            let chains = vec![appended_links(follows_track)];
+            let mut frames = Interleaver::new(chains, &mut warnings).unwrap();
+            assert!(frames.take_appended().is_empty());
+            let mut order = Vec::new();
+            let mut appended = Vec::new();
+            while let Some(timed) = frames.next(&mut warnings).unwrap() {
+                order.push((timed.frame.track, timed.frame.timestamp));
+                appended.extend(frames.take_appended());
+            }
+            assert_eq!(order[..4], [(0, 0), (1, 5), (0, 10), (1, 25)]);
+            assert_eq!(order[4..], expected);
+            let inputs: Vec<usize> = appended.iter().map(|appended| appended.input).collect();
+            assert_eq!(inputs, [1, 2]);
+            assert_eq!([0, 1].map(|track| appended[1].start(track)), starts);
+            assert_eq!(appended[1].start(9), 25);
+            assert!(frames.has_ended(0));
+            assert_eq!(frames.position(), (0, 3));
+        }
     }
 }

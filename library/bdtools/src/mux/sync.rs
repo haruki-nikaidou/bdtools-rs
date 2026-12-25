@@ -15,6 +15,8 @@ pub(super) struct Timeline {
     sync: Option<Sync>,
     /// The number of the next frame.
     next_frame: u64,
+    /// Where the source begins in the output, when it is appended.
+    offset: i64,
 }
 
 impl Timeline {
@@ -42,7 +44,21 @@ impl Timeline {
             map,
             sync: options.sync,
             next_frame: 0,
+            offset: 0,
         })
+    }
+
+    /// Goes on after the timeline of the track before, whose end is `offset`. A timestamp file is
+    /// for all sources of a track.
+    pub fn follow(&mut self, before: &mut Self, offset: u64) {
+        if self.map.is_none() && before.map.is_some() {
+            self.map = before.map.take();
+            self.next_frame = before.next_frame;
+            self.offset = before.offset;
+            self.sync = self.sync.or(before.sync);
+        } else {
+            self.offset = i64::try_from(offset).unwrap_or(i64::MAX);
+        }
     }
 
     /// Changes the times of the next frame and returns by how much it moved.
@@ -58,6 +74,7 @@ impl Timeline {
             frame.timestamp = sync.timestamp(frame.timestamp);
             frame.duration = frame.duration.map(|duration| sync.duration(duration));
         }
+        frame.timestamp = frame.timestamp.saturating_add(self.offset);
         frame.timestamp.saturating_sub(before)
     }
 }
@@ -105,10 +122,18 @@ mod tests {
         let mut both = Timeline {
             map: Some(map),
             sync: Some(sync),
-            next_frame: 0,
+            ..Timeline::default()
         };
         let duration = Some(6_000_000);
         assert_eq!(apply(&mut both, 7), (1_000_000, duration, 999_993));
         assert_eq!(apply(&mut both, 8), (7_000_000, duration, 6_999_992));
+
+        // An appended source goes on where the one before ends, or in its timestamp file.
+        let mut appended = Timeline::default();
+        appended.follow(&mut plain, 100);
+        assert_eq!(apply(&mut appended, 7), (107, Some(10), 100));
+        let mut appended = Timeline::default();
+        appended.follow(&mut both, 100);
+        assert_eq!(apply(&mut appended, 0).0, 13_000_000);
     }
 }

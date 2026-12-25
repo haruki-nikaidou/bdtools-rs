@@ -1,6 +1,7 @@
 //! Everything in the output that is not a track: segment info, chapters, tags and attachments.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 
 use super::options::{
     AttachmentScope, GlobalOptions, InputSpec, LinkOptions, MergeJob, TimestampScale,
@@ -60,6 +61,9 @@ impl CopiedTrack {
 pub(super) struct Metadata {
     /// A Chapters element, maybe without children.
     pub chapters: Element,
+    /// The chapters of appended inputs by the index of the input. Their times are those of the
+    /// input, because nobody knows yet where it begins.
+    pub appended_chapters: BTreeMap<usize, Element>,
     /// Tag elements, without the statistics that are made at the end.
     pub tags: Vec<Element>,
     /// AttachedFile elements.
@@ -78,6 +82,7 @@ pub(super) fn collect(
     let rules = global.language_rules();
     let mut out = Metadata {
         chapters: Element::master(ids::CHAPTERS, vec![]),
+        appended_chapters: BTreeMap::new(),
         tags: Vec::new(),
         attachments: Vec::new(),
     };
@@ -97,14 +102,15 @@ pub(super) fn collect(
     let mut used = ChapterUids::default();
     if let Some(path) = &global.chapters {
         let loaded = chapters::load(path, &global.chapter_load(), ctx)?;
-        out.add_chapters(loaded.chapters, loaded.tags, &mut used, ctx);
+        let mut chapters = out.with_unique_uids(loaded.chapters, loaded.tags, &mut used, ctx);
+        out.chapters.children_mut().append(chapters.children_mut());
     }
     if let Some(path) = &global.global_tags {
         let mut loaded = tags::load(path, rules, ctx.langs)?;
         out.tags.append(loaded.children_mut());
     }
 
-    for input in inputs {
+    for (index, input) in inputs.iter().enumerate() {
         let file_uids = out.add_attachments(input, global, &mut used_files, ctx);
         let mut own_tags = input_tags(input, global, ctx);
         let track_uids = CopiedTrack::changes(&input.tracks);
@@ -113,7 +119,13 @@ pub(super) fn collect(
         }
         let chapters = input_chapters(input, global, &track_uids, ctx, reporter);
         let empty = || Element::master(ids::CHAPTERS, vec![]);
-        out.add_chapters(chapters.unwrap_or_else(empty), own_tags, &mut used, ctx);
+        let chapters = chapters.unwrap_or_else(empty);
+        let mut chapters = out.with_unique_uids(chapters, own_tags, &mut used, ctx);
+        if !input.spec.append {
+            out.chapters.children_mut().append(chapters.children_mut());
+        } else if !chapters.children().is_empty() {
+            out.appended_chapters.insert(index, chapters);
+        }
         for &CopiedTrack { tid, uid, .. } in &input.tracks {
             let Some(path) = input.spec.track_options(tid).tags else {
                 continue;
@@ -136,14 +148,15 @@ struct ChapterUids {
 }
 
 impl Metadata {
-    /// Adds the editions of a Chapters element and the tags that come with them.
-    fn add_chapters(
+    /// Replaces the UIDs in a Chapters element that are in use, and adds the tags that come with
+    /// it.
+    fn with_unique_uids(
         &mut self,
         mut chapters: Element,
         mut tags: Vec<Element>,
         used: &mut ChapterUids,
         ctx: &mut Context,
-    ) {
+    ) -> Element {
         let mut editions = HashMap::new();
         let mut atoms = HashMap::new();
         for edition in chapters.children_mut() {
@@ -159,8 +172,8 @@ impl Metadata {
             tag.remap(&[ids::TAG_EDITION_UID], &editions);
             tag.remap(&[ids::TAG_CHAPTER_UID], &atoms);
         }
-        self.chapters.children_mut().append(chapters.children_mut());
         self.tags.append(&mut tags);
+        chapters
     }
 
     /// Adds the attachments of an input and returns the UIDs that changed.
@@ -289,25 +302,41 @@ fn chapter_language(global: &GlobalOptions) -> Language {
     language.unwrap_or_else(chapters::default_language)
 }
 
+/// Where an input begins in the output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct InputStart {
+    /// Nanoseconds.
+    pub start: u64,
+    pub file: PathBuf,
+    pub title: Option<String>,
+}
+
 /// The chapters that `--generate-chapters` asks for, as a Chapters element. `duration` is that of
-/// the output.
+/// the output, and `inputs` are the first input and those appended to it.
 pub(super) fn generated_chapters(
     mode: GenerateMode,
     duration: u64,
+    inputs: &[InputStart],
     global: &GlobalOptions,
     ctx: &mut Context,
 ) -> Result<Element, Error> {
-    let starts = match mode {
-        GenerateMode::WhenAppending => vec![0],
-        GenerateMode::Interval(interval) => interval_starts(interval, duration),
+    let points: Vec<ChapterPoint> = match mode {
+        GenerateMode::WhenAppending => inputs
+            .iter()
+            .map(|input| ChapterPoint {
+                start: input.start,
+                file: Some(&input.file),
+                title: input.title.as_deref(),
+            })
+            .collect(),
+        GenerateMode::Interval(interval) => interval_starts(interval, duration)
+            .into_iter()
+            .map(|start| ChapterPoint {
+                start,
+                ..ChapterPoint::default()
+            })
+            .collect(),
     };
-    let points: Vec<ChapterPoint> = starts
-        .into_iter()
-        .map(|start| ChapterPoint {
-            start,
-            ..ChapterPoint::default()
-        })
-        .collect();
     let template = global.generate_chapters_name_template.as_deref();
     let template = template.unwrap_or(DEFAULT_NAME_TEMPLATE);
     let mut chapters = chapters::from_flat(generate(&points, template, 1));
