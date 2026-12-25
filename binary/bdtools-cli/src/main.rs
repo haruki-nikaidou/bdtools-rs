@@ -2,6 +2,7 @@
 
 mod cli;
 mod ordered;
+mod term;
 
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -12,6 +13,8 @@ use clap::error::ErrorKind;
 use clap::{CommandFactory as _, FromArgMatches as _};
 
 use crate::cli::{Cli, Command};
+use crate::term::banner;
+use crate::term::caps::Capabilities;
 
 /// The exit code of usage errors and failed runs.
 const EXIT_ERROR: u8 = 2;
@@ -24,7 +27,9 @@ fn main() -> ExitCode {
     let matches = match Cli::command().try_get_matches_from(&args) {
         Ok(matches) => matches,
         Err(err) if is_top_level_help(&err, &args) => {
-            return write_stdout(help_page(&err).as_bytes());
+            // clap stops at the help flag, before there is a `Cli` to ask.
+            let no_banner = args.iter().any(|arg| arg == "--no-banner");
+            return write_stdout(help_page(&Capabilities::probe(), no_banner).as_bytes());
         }
         Err(err) => err.exit(),
     };
@@ -109,8 +114,29 @@ fn is_top_level_help(err: &clap::Error, args: &[OsString]) -> bool {
         .is_none_or(is_help_flag)
 }
 
-fn help_page(err: &clap::Error) -> String {
-    err.render().to_string()
+/// The help card printed under the banner: clap's default without its leading
+/// `about` line, because the banner already carries the tagline.
+const BANNER_HELP_TEMPLATE: &str = "{usage-heading} {usage}\n\n{all-args}";
+
+/// The top-level help as printed: the banner header and a blank line unless
+/// declined, then clap's text, styled only where `caps` allows colors. `-h`
+/// and `--help` print the same card.
+fn help_page(caps: &Capabilities, no_banner: bool) -> String {
+    let mut command = Cli::command();
+    if !no_banner {
+        command = command.help_template(BANNER_HELP_TEMPLATE);
+    }
+    let help = command.render_help();
+    let help = if caps.colors() {
+        help.ansi().to_string()
+    } else {
+        help.to_string()
+    };
+    if no_banner {
+        help
+    } else {
+        format!("{}\n{help}", banner::header(caps))
+    }
 }
 
 #[cfg(test)]
@@ -121,8 +147,9 @@ mod tests {
 
     use clap::CommandFactory as _;
 
-    use super::{expand_option_files, is_top_level_help};
+    use super::{expand_option_files, help_page, is_top_level_help};
     use crate::cli::Cli;
+    use crate::term::caps::Capabilities;
 
     /// Expands `args` with `file` as the content of `opts.json`, the only file
     /// there is.
@@ -209,6 +236,41 @@ mod tests {
                 .try_get_matches_from(&args)
                 .expect_err("none of these run");
             assert_eq!(is_top_level_help(&err, &args), expected, "{args:?}");
+        }
+    }
+    #[test]
+    fn the_help_is_styled_only_where_colors_are_allowed() {
+        let color = Capabilities {
+            tty: true,
+            ansi: true,
+            no_color: false,
+            columns: 80,
+        };
+        let page = help_page(&color, false);
+        assert!(page.starts_with('█'), "{page}");
+        assert!(help_page(&color, true).contains('\x1b'));
+        let colorless = Capabilities {
+            no_color: true,
+            ..color
+        };
+        assert!(!help_page(&colorless, false).contains('\x1b'));
+    }
+
+    #[test]
+    fn the_tagline_is_printed_once() {
+        let plain = Capabilities {
+            tty: false,
+            ansi: false,
+            no_color: false,
+            columns: 80,
+        };
+        for no_banner in [false, true] {
+            let page = help_page(&plain, no_banner);
+            assert_eq!(page.matches(crate::cli::TAGLINE).count(), 1, "{page}");
+            assert!(
+                page.contains("Usage: bdtools [OPTIONS] <COMMAND>"),
+                "{page}"
+            );
         }
     }
 }

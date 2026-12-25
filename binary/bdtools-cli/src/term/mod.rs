@@ -1,0 +1,4 @@
+//! What the program draws on a terminal.
+
+pub mod banner;
+pub mod caps;

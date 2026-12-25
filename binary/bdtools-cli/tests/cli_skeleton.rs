@@ -26,18 +26,49 @@ fn option_file(name: &str, content: &str) -> String {
     format!("@{}", path.display())
 }
 
+const TAGLINE: &str = "Blu-ray toolkit: BDInfo reports, Matroska tools, FFmpeg encoding";
+
+const HEADER: &str =
+    "bdtools 0.1.0 - Blu-ray toolkit: BDInfo reports, Matroska tools, FFmpeg encoding\n";
+
 #[test]
-fn every_top_level_help_path_prints_the_help_and_succeeds() {
+fn the_top_level_help_is_headed_by_the_banner_unless_declined() {
+    let bare_help = bdtools(&["--no-banner", "--help"]);
+    assert_eq!(bare_help.status.code(), Some(0));
+    assert!(
+        !stdout(&bare_help).contains(HEADER),
+        "{}",
+        stdout(&bare_help)
+    );
+    assert!(
+        stdout(&bare_help).contains("Usage: bdtools"),
+        "{}",
+        stdout(&bare_help)
+    );
+    // Without the banner clap's own `about` line carries the tagline; under the
+    // banner the card starts at the usage line.
+    let card = stdout(&bare_help)
+        .strip_prefix(&format!("{TAGLINE}\n\n"))
+        .expect("the bare help starts with the tagline");
+
     for args in [[].as_slice(), &["-h"], &["--help"]] {
         let output = bdtools(args);
         assert_eq!(output.status.code(), Some(0), "{args:?}");
-        assert!(
-            stdout(&output).contains("Usage: bdtools"),
-            "{args:?}: {}",
-            stdout(&output)
-        );
+        assert_eq!(stdout(&output), format!("{HEADER}\n{card}"), "{args:?}");
         assert_eq!(stderr(&output), "", "{args:?}");
     }
+}
+
+#[test]
+fn the_help_of_a_subcommand_has_no_banner() {
+    let output = bdtools(&["completions", "--help"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(!stdout(&output).contains(HEADER), "{}", stdout(&output));
+    assert!(
+        stdout(&output).contains("Usage: bdtools completions"),
+        "{}",
+        stdout(&output)
+    );
 }
 
 #[test]
