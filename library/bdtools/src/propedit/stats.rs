@@ -11,10 +11,9 @@ use crate::matroska::cluster::{ClusterReader, frame_times};
 use crate::matroska::compression::{ContentEncoding, content_encodings, decode_frame};
 use crate::matroska::index::SegmentIndex;
 use crate::matroska::info::timestamp_scale;
-use crate::matroska::schema::ids;
-use crate::matroska::{tags, track};
+use crate::matroska::track;
 use crate::report::Reporter;
-use crate::tags::statistics::{STATISTICS_TAGS, TrackStatistics, is_statistic};
+use crate::tags::statistics::{TrackStatistics, remove_statistics};
 
 /// What is known about a track while its frames are read.
 struct Counter {
@@ -74,23 +73,16 @@ pub(super) fn collect<R: Read + Seek>(
         .collect()
 }
 
-/// Removes the statistics from a Tags element. Other tags that share a Tag with them stay; some
-/// programs write everything about a track into one.
+/// Removes the statistics from a Tags element.
 pub(super) fn remove(tags: &mut Element) {
-    tags.children_mut().retain_mut(|tag| {
-        let Some(listed) = tags::string_of(tag, STATISTICS_TAGS).map(str::to_owned) else {
-            return true;
-        };
-        tag.children_mut().retain(|child| {
-            child.id != ids::SIMPLE_TAG || !is_statistic(tags::name(child), &listed)
-        });
-        tags::simple_tags(tag).next().is_some()
-    });
+    tags.children_mut().retain_mut(remove_statistics);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::matroska::schema::ids;
+    use crate::matroska::tags;
     use crate::tags::simple_tag;
 
     #[test]

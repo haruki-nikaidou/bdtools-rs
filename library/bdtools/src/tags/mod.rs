@@ -86,6 +86,23 @@ fn complete_simple_tags(
     Ok(())
 }
 
+/// Makes a Tag belong to the track with the given UID instead of any other.
+pub(crate) fn assign_to_track(tag: &mut Element, uid: u64) {
+    let children = tag.children_mut();
+    let index = children
+        .iter()
+        .position(|child| child.id == ids::TARGETS)
+        .unwrap_or_else(|| {
+            children.insert(0, Element::master(ids::TARGETS, Vec::new()));
+            0
+        });
+    let targets = &mut children[index];
+    targets.remove_all(ids::TAG_TRACK_UID);
+    targets
+        .children_mut()
+        .push(Element::uint(ids::TAG_TRACK_UID, uid));
+}
+
 /// A SimpleTag with a string value.
 pub(crate) fn simple_tag(name: &str, value: impl Into<String>) -> Element {
     Element::master(

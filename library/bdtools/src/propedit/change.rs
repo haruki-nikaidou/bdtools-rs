@@ -19,12 +19,12 @@ pub(super) fn apply(
     match change {
         Change::Set { value, .. } => {
             for element in elements(property, value, rules, langs)? {
-                replace(master(root, masters), element);
+                replace(root.master_mut(masters), element);
             }
         }
         Change::Add { value, .. } => {
             for element in elements(property, value, rules, langs)? {
-                let master = master(root, masters);
+                let master = root.master_mut(masters);
                 let multiple = schema::def(element.id).is_some_and(|def| def.multiple);
                 if !multiple && master.find(element.id).is_some() {
                     return Err(Error::Invalid(format!(
@@ -74,23 +74,6 @@ fn elements(
         elements.push(ietf);
     }
     Ok(elements)
-}
-
-/// The master at the end of a path. Masters that do not exist are created.
-fn master<'a>(root: &'a mut Element, path: &[ElementId]) -> &'a mut Element {
-    let mut current = root;
-    for &id in path {
-        let children = current.children_mut();
-        let index = children
-            .iter()
-            .position(|child| child.id == id)
-            .unwrap_or_else(|| {
-                children.push(Element::master(id, Vec::new()));
-                children.len() - 1
-            });
-        current = &mut children[index];
-    }
-    current
 }
 
 /// Puts `element` in the place of the first child with its ID and removes the others.

@@ -1,5 +1,6 @@
 //! Element trees: decoding, access and encoding.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use super::vint::{id_len, read_header, size_len, write_id, write_size};
@@ -217,6 +218,47 @@ impl Element {
     /// Panics when the element is not a master.
     pub fn remove_all(&mut self, id: ElementId) {
         self.children_mut().retain(|child| child.id != id);
+    }
+
+    /// The master at the end of a path below this one. Masters that do not exist are created.
+    ///
+    /// # Panics
+    ///
+    /// Panics when an element on the path is not a master.
+    pub fn master_mut(&mut self, path: &[ElementId]) -> &mut Element {
+        let mut current = self;
+        for &id in path {
+            let children = current.children_mut();
+            let index = children
+                .iter()
+                .position(|child| child.id == id)
+                .unwrap_or_else(|| {
+                    children.push(Element::master(id, Vec::new()));
+                    children.len() - 1
+                });
+            current = &mut children[index];
+        }
+        current
+    }
+
+    /// Replaces the values of the unsigned integers with one of the `ids`, anywhere in the tree.
+    pub fn remap(&mut self, ids: &[ElementId], map: &HashMap<u64, u64>) {
+        if map.is_empty() {
+            return;
+        }
+        match &mut self.value {
+            Value::Master(children) => {
+                for child in children {
+                    child.remap(ids, map);
+                }
+            }
+            Value::Uint(value) if ids.contains(&self.id) => {
+                if let Some(new) = map.get(value) {
+                    *value = *new;
+                }
+            }
+            _ => {}
+        }
     }
 }
 

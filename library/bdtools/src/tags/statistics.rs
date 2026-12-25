@@ -104,8 +104,19 @@ fn tag(track_uid: u64, values: [String; 4], writing_app: &str, date: Option<Stri
     Element::master(ids::TAG, children)
 }
 
+/// Removes the statistics from a Tag and returns whether anything else is in it. Some programs
+/// write everything about a track into one Tag.
+pub(crate) fn remove_statistics(tag: &mut Element) -> bool {
+    let Some(listed) = tags::string_of(tag, STATISTICS_TAGS).map(str::to_owned) else {
+        return true;
+    };
+    tag.children_mut()
+        .retain(|child| child.id != ids::SIMPLE_TAG || !is_statistic(tags::name(child), &listed));
+    tags::simple_tags(tag).next().is_some()
+}
+
 /// Whether a tag called `name` is part of the statistics when its Tag lists `listed` as
-/// [`STATISTICS_TAGS`]. Some programs write other tags into the same Tag.
+/// [`STATISTICS_TAGS`].
 pub(crate) fn is_statistic(name: &str, listed: &str) -> bool {
     name.starts_with(PREFIX) || listed.split_whitespace().any(|other| other == name)
 }

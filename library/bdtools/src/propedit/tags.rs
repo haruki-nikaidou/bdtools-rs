@@ -62,7 +62,7 @@ pub(super) fn replace(tags: &mut Element, scope: Scope, new: Vec<Element>) {
     }
     children.extend(new.into_iter().map(|mut tag| {
         if let Scope::Track(uid) = scope {
-            assign(&mut tag, uid);
+            tags::assign_to_track(&mut tag, uid);
         }
         tag
     }));
@@ -89,23 +89,6 @@ fn release(tag: &mut Element, uid: u64) -> bool {
         }
     }
     false
-}
-
-/// Makes a Tag belong to the track with the given UID instead of any other.
-fn assign(tag: &mut Element, uid: u64) {
-    let children = tag.children_mut();
-    let index = children
-        .iter()
-        .position(|child| child.id == ids::TARGETS)
-        .unwrap_or_else(|| {
-            children.insert(0, Element::master(ids::TARGETS, Vec::new()));
-            0
-        });
-    let targets = &mut children[index];
-    targets.remove_all(ids::TAG_TRACK_UID);
-    targets
-        .children_mut()
-        .push(Element::uint(ids::TAG_TRACK_UID, uid));
 }
 
 #[cfg(test)]

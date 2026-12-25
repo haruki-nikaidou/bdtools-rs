@@ -140,7 +140,7 @@ pub enum AppendMode {
 }
 
 /// Options for one input.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FileOptions {
     pub audio_tracks: Option<TrackList>,
     pub video_tracks: Option<TrackList>,
@@ -166,6 +166,10 @@ pub struct FileOptions {
     pub title_from_disc: bool,
     pub attach_disc_cover: bool,
     pub keep_dolby_vision_layers_separate: bool,
+    /// Copied from the global options.
+    pub probe_range_percentage: Option<f64>,
+    /// Copied from the global options.
+    pub default_language: Option<Language>,
 }
 
 impl Default for FileOptions {
@@ -193,6 +197,8 @@ impl Default for FileOptions {
             title_from_disc: false,
             attach_disc_cover: false,
             keep_dolby_vision_layers_separate: false,
+            probe_range_percentage: None,
+            default_language: None,
         }
     }
 }

@@ -23,7 +23,7 @@ use crate::lang::LanguageRules;
 use crate::matroska::index::{ParseMode, SegmentIndex, index_segment};
 use crate::matroska::load::load_merged;
 use crate::matroska::rewrite::{RewritePlan, apply, plan_replace};
-use crate::matroska::schema::{ElementId, ids};
+use crate::matroska::schema::ids;
 use crate::matroska::track;
 use crate::report::Reporter;
 use attachments::AttachmentList;
@@ -247,7 +247,9 @@ fn edit(
     }
     let (list, new_file_uids) = attachments.finish()?;
     edited.attachments = list;
-    remap(&mut edited.tags, &[ids::TAG_ATTACHMENT_UID], &new_file_uids);
+    edited
+        .tags
+        .remap(&[ids::TAG_ATTACHMENT_UID], &new_file_uids);
     update_track_references(original, &mut edited, reporter)?;
     Ok(edited)
 }
@@ -316,10 +318,10 @@ fn update_track_references(
              will not find them any more."
         ));
     }
-    remap(&mut edited.tags, &[ids::TAG_TRACK_UID], &uids);
-    remap(&mut edited.chapters, &[ids::CHAPTER_TRACK_UID], &uids);
+    edited.tags.remap(&[ids::TAG_TRACK_UID], &uids);
+    edited.chapters.remap(&[ids::CHAPTER_TRACK_UID], &uids);
     let in_tracks = [ids::TRACK_PLANE_UID, ids::TRACK_JOIN_UID];
-    remap(&mut edited.tracks, &in_tracks, &uids);
+    edited.tracks.remap(&in_tracks, &uids);
     Ok(())
 }
 
@@ -335,26 +337,6 @@ fn require_unique(values: &[Option<u64>], name: &str) -> Result<(), Error> {
         }
     }
     Ok(())
-}
-
-/// Replaces the values of the elements `ids` anywhere in a tree.
-fn remap(element: &mut Element, ids: &[ElementId], map: &HashMap<u64, u64>) {
-    if map.is_empty() {
-        return;
-    }
-    match &mut element.value {
-        Value::Master(children) => {
-            for child in children {
-                remap(child, ids, map);
-            }
-        }
-        Value::Uint(value) if ids.contains(&element.id) => {
-            if let Some(new) = map.get(value) {
-                *value = *new;
-            }
-        }
-        _ => {}
-    }
 }
 
 /// Plans the writes for everything that was changed, one after the other.

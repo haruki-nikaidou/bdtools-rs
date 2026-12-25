@@ -310,7 +310,9 @@ fn check_timestamp_scale(info: &Element, opts: &WriterOptions) -> Result<(), Err
     Ok(())
 }
 
-fn check_webm_tracks(tracks: &[OutTrack]) -> Result<(), Error> {
+/// Refuses tracks that a WebM file must not have. [`SegmentWriter::create`] does the same, but by
+/// then the output file exists.
+pub(crate) fn check_webm_tracks(tracks: &[OutTrack]) -> Result<(), Error> {
     for track in tracks {
         let codec_id = track::codec_id(&track.entry);
         let allowed = matches!(
