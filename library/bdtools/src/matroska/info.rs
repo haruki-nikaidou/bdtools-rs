@@ -1,9 +1,24 @@
 //! Values of the Info element.
 
+use jiff::Timestamp;
+
 use crate::ebml::Element;
 use crate::matroska::schema::{ElementId, ids};
 
 const DEFAULT_TIMESTAMP_SCALE: u64 = 1_000_000;
+
+/// Nanoseconds from the Unix epoch to 2001-01-01T00:00:00Z, which EBML dates count from.
+const EBML_EPOCH: i128 = 978_307_200 * 1_000_000_000;
+
+/// The point in time of an EBML date; `None` when it is out of range.
+pub fn timestamp_from_date(date: i64) -> Option<Timestamp> {
+    Timestamp::from_nanosecond(EBML_EPOCH + i128::from(date)).ok()
+}
+
+/// The EBML date of a point in time; `None` when it is out of range (about 1708 to 2293).
+pub fn date_from_timestamp(timestamp: Timestamp) -> Option<i64> {
+    i64::try_from(timestamp.as_nanosecond() - EBML_EPOCH).ok()
+}
 
 /// The length of a Segment tick in nanoseconds.
 pub fn timestamp_scale(info: &Element) -> u64 {

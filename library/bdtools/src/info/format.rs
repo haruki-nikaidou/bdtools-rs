@@ -3,19 +3,15 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
-use jiff::Timestamp;
-
 use super::{Hexdump, InfoOptions, Positions};
 use crate::ebml::{Element, Span, Value};
 use crate::matroska::cluster::BlockRecord;
+use crate::matroska::info::timestamp_from_date;
 use crate::matroska::schema::{self, ElementId, ids};
 use crate::time::format_timestamp;
 
 /// How many bytes of a binary value are printed unless all of them are asked for.
 const SHORT_DUMP: usize = 16;
-
-/// Seconds from the Unix epoch to 2001-01-01T00:00:00Z, which EBML dates count from.
-const EBML_EPOCH: i128 = 978_307_200;
 
 /// What the text of a value depends on besides the element itself.
 #[derive(Clone, Copy)]
@@ -159,10 +155,9 @@ pub(super) fn track_type_name(track_type: u64) -> &'static str {
 }
 
 fn date_text(ns: i64) -> String {
-    let unix_ns = EBML_EPOCH * 1_000_000_000 + i128::from(ns);
-    match Timestamp::from_nanosecond(unix_ns) {
-        Ok(time) => time.strftime("%Y-%m-%d %H:%M:%S UTC").to_string(),
-        Err(_) => ns.to_string(),
+    match timestamp_from_date(ns) {
+        Some(time) => time.strftime("%Y-%m-%d %H:%M:%S UTC").to_string(),
+        None => ns.to_string(),
     }
 }
 

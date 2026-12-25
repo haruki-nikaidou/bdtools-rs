@@ -4,6 +4,7 @@ pub mod ebml;
 pub mod error;
 pub mod info;
 pub mod matroska;
+pub mod propedit;
 pub mod report;
 pub mod rng;
 pub mod time;
