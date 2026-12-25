@@ -8,6 +8,8 @@ use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use bdtools::av::PacketReader;
+use bdtools::av::demux::Demuxer;
 use bdtools::av::ffi::{self, Bsf};
 use bdtools::av::io::{AvInput, ConcatReader, open};
 use bdtools::av::stream_info::AvStreamInfo;
@@ -648,4 +650,33 @@ fn a_split_transport_stream_is_read_as_one() {
     for path in paths {
         fs::remove_file(path).unwrap();
     }
+}
+
+#[test]
+fn a_demuxer_reads_on_from_another_place() {
+    let input = AvInput::Path(common::hevc_ac3_ts());
+    let mut demuxer = Demuxer::open(input, None, &[], true).unwrap();
+    let time_base = demuxer.streams()[0].time_base;
+    assert_eq!(time_base, (1, 90_000));
+    let starts: Vec<_> = demuxer
+        .streams()
+        .iter()
+        .map(|info| info.start_time)
+        .collect();
+    // The audio begins a little earlier than the video.
+    assert!(starts[0] > Some(0) && starts[1] == Some(0), "{starts:?}");
+
+    let first_video = |demuxer: &mut Demuxer| loop {
+        let (stream, packet) = demuxer.next().unwrap().unwrap();
+        if stream == 0 {
+            return packet.dts().unwrap();
+        }
+    };
+    while demuxer.next().unwrap().is_some() {}
+    assert_eq!(demuxer.position().0, demuxer.position().1);
+    demuxer.seek(0, 2 * 90_000, true).unwrap();
+    let time = first_video(&mut demuxer);
+    assert!((90_000..=2 * 90_000).contains(&time), "{time}");
+    demuxer.seek(0, 0, true).unwrap();
+    assert!(first_video(&mut demuxer) <= 0);
 }

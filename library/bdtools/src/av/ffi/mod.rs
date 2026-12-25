@@ -12,6 +12,7 @@ use crate::error::Error;
 
 mod bsf;
 mod codec;
+mod container;
 mod filter;
 mod frame;
 mod input;
@@ -26,6 +27,7 @@ pub use codec::{
     supported_channel_layouts, supported_pixel_formats, supported_sample_formats,
     supported_sample_rates,
 };
+pub use container::{AvChapter, attached_picture, chapters, metadata, recognized_format};
 pub use filter::{Graph, GraphKind, PictureOutput, SampleOutput};
 pub use frame::{
     clear_picture_type, complete_channel_layout, empty_frame, frame_duration, picture_format,
@@ -84,6 +86,16 @@ pub fn codec_long_name(id: av_codec::Id) -> String {
 pub fn profile_name(id: av_codec::Id, profile: i32) -> Option<String> {
     // SAFETY: the result is a static string or null.
     unsafe { text(sys::avcodec_profile_name(id.into(), profile)) }
+}
+
+/// The fraction, or the closest one whose parts fit.
+pub fn reduce(num: i64, den: i64) -> (i32, i32) {
+    let mut result = (0, 0);
+    // SAFETY: the function only computes and writes both results.
+    unsafe {
+        sys::av_reduce(&mut result.0, &mut result.1, num, den, i32::MAX.into());
+    }
+    result
 }
 
 /// The error with FFmpeg's text for an error code.

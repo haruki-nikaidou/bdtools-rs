@@ -176,7 +176,7 @@ unsafe fn channel_mask(layout: *const sys::AVChannelLayout) -> u64 {
 /// # Safety
 ///
 /// `entries` is null, which is an empty dictionary, or points to a valid one.
-unsafe fn dictionary(entries: *const sys::AVDictionary) -> Vec<(String, String)> {
+pub(super) unsafe fn dictionary(entries: *const sys::AVDictionary) -> Vec<(String, String)> {
     let mut pairs = Vec::new();
     let mut entry = ptr::null();
     loop {
