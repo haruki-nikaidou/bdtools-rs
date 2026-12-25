@@ -1,5 +1,6 @@
 //! Matroska tooling, Blu-ray playlist remuxing and FFmpeg-backed encoding.
 
+pub mod attachment;
 pub mod chapters;
 pub mod context;
 pub mod ebml;
@@ -14,4 +15,5 @@ pub mod segmentinfo;
 pub mod tags;
 pub mod text;
 pub mod time;
+pub mod timestamps_file;
 pub mod xml;

@@ -13,6 +13,7 @@ encoding_rs.workspace = true
 flate2.workspace = true
 getrandom.workspace = true
 jiff.workspace = true
+mime_guess.workspace = true
 oxilangtag.workspace = true
 quick-xml.workspace = true
 thiserror.workspace = true
