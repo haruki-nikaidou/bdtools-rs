@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::testing::*;
 use super::*;
+use crate::disc::testing::aligned_unit;
 use crate::error::ScanStage;
+use crate::scan::{ScanMode, ScanObservers, ScanOptions, open_fs};
 
 fn open(image: Vec<u8>) -> Result<IsoFs, BdError> {
     IsoFs::open_reader(FaultyIso::boxed(image, 0..0))
@@ -510,4 +512,59 @@ fn a_file_cannot_be_opened_when_the_image_is_gone() {
     let error = disc.open(&["data.bin"]).err().unwrap();
     assert_eq!(error.to_string(), "no more opens");
     assert_eq!(read(&disc, &["tiny.txt"]), b"hello");
+}
+
+/// An image of a disc with an AACS key file and the stream file `stream`.
+fn aacs_iso(stream: &[u8]) -> Vec<u8> {
+    let root = [
+        fid(0x0A, "", 2, 0),
+        fid(0x02, "BDMV", 4, 0),
+        fid(0x02, "AACS", 5, 0),
+    ];
+    let mut iso = iso_with_root(300, "BDVOL", &root);
+    let mut write_dir = |block: u32, children: &[(u8, &str, u32)]| {
+        let mut fids = vec![fid(0x0A, "", block, 0)];
+        fids.extend(
+            children
+                .iter()
+                .map(|&(kind, name, at)| fid(kind, name, at, 0)),
+        );
+        let data = dir_data(&fids);
+        let entry = fe(261, 4, 3, data.len() as u64, &data);
+        iso.write(260 + block as usize, &entry);
+    };
+    write_dir(
+        4,
+        &[
+            (0x02, "CLIPINF", 6),
+            (0x02, "PLAYLIST", 7),
+            (0x02, "STREAM", 8),
+        ],
+    );
+    write_dir(5, &[(0x00, "Unit_Key_RO.inf", 9)]);
+    write_dir(6, &[]);
+    write_dir(7, &[]);
+    write_dir(8, &[(0x00, "00000.m2ts", 10)]);
+    iso.write(269, &fe(261, 5, 3, 0, b""));
+    let len = stream.len();
+    let entry = fe(261, 5, 0, len as u64, &sad(0, len as u32, 20));
+    iso.write(270, &entry);
+    iso.write(280, stream);
+    iso.bytes
+}
+
+#[test]
+fn encryption_is_found_in_an_image() {
+    let is_encrypted = |unit: Vec<u8>| {
+        let disc = open(aacs_iso(&unit.repeat(2))).unwrap();
+        let observers = ScanObservers::none();
+        let options = ScanOptions::default();
+        let report = open_fs(&disc, ScanMode::Metadata, options, None, observers).unwrap();
+        assert!(report.errors.is_empty());
+        report.disc.is_aacs_encrypted
+    };
+    assert!(is_encrypted(aligned_unit(&[0])));
+    // A decrypted copy that still has the key file.
+    let all: Vec<usize> = (0..32).collect();
+    assert!(!is_encrypted(aligned_unit(&all)));
 }
