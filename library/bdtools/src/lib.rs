@@ -1,6 +1,7 @@
 //! Matroska tooling, Blu-ray playlist remuxing and FFmpeg-backed encoding.
 
 pub mod error;
+pub mod matroska;
 pub mod report;
 pub mod rng;
 pub mod time;
