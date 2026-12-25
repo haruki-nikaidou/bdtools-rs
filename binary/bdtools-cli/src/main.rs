@@ -40,6 +40,10 @@ fn main() -> ExitCode {
     match cli.command {
         Command::Completions { shell } => completions(shell),
         Command::Info(args) => cmd::info::run(args),
+        Command::Propedit(args) => {
+            let matches = matches.subcommand_matches("propedit");
+            cmd::propedit::run(&args, matches.expect("the matches of the subcommand"))
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 //! What the subcommands do.
 
 pub mod info;
+pub mod propedit;
 
 use std::process::ExitCode;
 
@@ -25,7 +26,6 @@ fn finish(result: Result<(), Error>) -> ExitCode {
 
 /// Closes a reported run: an error is printed through the reporter and exits
 /// with 2, a run with warnings exits with 1, a clean one with 0.
-#[expect(dead_code, reason = "used by the subcommands that report warnings")]
 fn finish_reported(result: Result<(), Error>, reporter: &mut ConsoleReporter) -> ExitCode {
     reporter.finish();
     match result {

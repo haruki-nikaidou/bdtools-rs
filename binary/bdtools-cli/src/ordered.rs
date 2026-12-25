@@ -2,13 +2,6 @@
 //!
 //! clap groups values by option. Subcommands whose options apply to the next
 //! input (or the next action) need the order in which they were typed.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by the subcommands whose options depend on their order"
-    )
-)]
 
 use clap::ArgMatches;
 use clap::parser::ValueSource;

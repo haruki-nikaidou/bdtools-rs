@@ -1,6 +1,7 @@
 //! The command line as clap types.
 
 pub mod info;
+pub mod propedit;
 
 use clap::{Parser, Subcommand};
 use clap_complete::Shell;
@@ -41,6 +42,8 @@ pub enum Command {
     },
     /// Print the elements of a Matroska file
     Info(info::InfoArgs),
+    /// Edit the headers of a Matroska file in place
+    Propedit(Box<propedit::PropeditArgs>),
 }
 
 #[cfg(test)]

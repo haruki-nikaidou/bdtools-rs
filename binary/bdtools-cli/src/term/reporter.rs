@@ -1,11 +1,6 @@
 //! The console side of [`bdtools::report::Reporter`]: messages, warnings and a
 //! progress percentage.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the subcommands that report warnings")
-)]
-
 use std::fs::File;
 use std::io::{self, IsTerminal as _, Write as _};
 use std::path::Path;
