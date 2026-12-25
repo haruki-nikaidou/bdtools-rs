@@ -8,4 +8,7 @@ pub mod clpi;
 pub mod error;
 pub mod language;
 pub mod mpls;
+pub mod playlist;
+pub mod scan;
 pub mod stream;
+pub mod ts;
