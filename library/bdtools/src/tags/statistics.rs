@@ -12,7 +12,9 @@ const VALUE_NAMES: [&str; 4] = ["BPS", "DURATION", "NUMBER_OF_FRAMES", "NUMBER_O
 const WRITING_APP: &str = "_STATISTICS_WRITING_APP";
 const WRITING_DATE: &str = "_STATISTICS_WRITING_DATE_UTC";
 /// Lists the names in [`VALUE_NAMES`]; its presence marks a Tag as a statistics tag.
-const STATISTICS_TAGS: &str = "_STATISTICS_TAGS";
+pub(crate) const STATISTICS_TAGS: &str = "_STATISTICS_TAGS";
+/// The names of the tags about the statistics begin with this.
+const PREFIX: &str = "_STATISTICS_";
 
 /// The characters of the largest 64-bit number.
 const PLACEHOLDER: &str = "00000000000000000000";
@@ -100,6 +102,12 @@ fn tag(track_uid: u64, values: [String; 4], writing_app: &str, date: Option<Stri
     }
     children.push(simple_tag(STATISTICS_TAGS, VALUE_NAMES.join(" ")));
     Element::master(ids::TAG, children)
+}
+
+/// Whether a tag called `name` is part of the statistics when its Tag lists `listed` as
+/// [`STATISTICS_TAGS`]. Some programs write other tags into the same Tag.
+pub(crate) fn is_statistic(name: &str, listed: &str) -> bool {
+    name.starts_with(PREFIX) || listed.split_whitespace().any(|other| other == name)
 }
 
 /// Whether a Tag holds statistics written by this or another program.

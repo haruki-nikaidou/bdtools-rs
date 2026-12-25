@@ -7,6 +7,7 @@ pub mod context;
 pub mod ebml;
 pub mod error;
 pub mod extract;
+pub mod identify;
 pub mod info;
 pub mod lang;
 pub mod matroska;

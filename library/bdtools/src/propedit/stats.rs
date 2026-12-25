@@ -14,12 +14,7 @@ use crate::matroska::info::timestamp_scale;
 use crate::matroska::schema::ids;
 use crate::matroska::{tags, track};
 use crate::report::Reporter;
-use crate::tags::statistics::TrackStatistics;
-
-/// Lists the names of the tags with statistics.
-const STATISTICS_TAGS: &str = "_STATISTICS_TAGS";
-/// The tags about the statistics begin with this.
-const PREFIX: &str = "_STATISTICS_";
+use crate::tags::statistics::{STATISTICS_TAGS, TrackStatistics, is_statistic};
 
 /// What is known about a track while its frames are read.
 struct Counter {
@@ -83,14 +78,11 @@ pub(super) fn collect<R: Read + Seek>(
 /// programs write everything about a track into one.
 pub(super) fn remove(tags: &mut Element) {
     tags.children_mut().retain_mut(|tag| {
-        let Some(names) = tags::string_of(tag, STATISTICS_TAGS) else {
+        let Some(listed) = tags::string_of(tag, STATISTICS_TAGS).map(str::to_owned) else {
             return true;
         };
-        let names: Vec<String> = names.split_whitespace().map(str::to_owned).collect();
         tag.children_mut().retain(|child| {
-            let name = tags::name(child);
-            child.id != ids::SIMPLE_TAG
-                || !(name.starts_with(PREFIX) || names.iter().any(|listed| listed == name))
+            child.id != ids::SIMPLE_TAG || !is_statistic(tags::name(child), &listed)
         });
         tags::simple_tags(tag).next().is_some()
     });
