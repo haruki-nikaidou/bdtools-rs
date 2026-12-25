@@ -131,6 +131,11 @@ impl<'a> BitReader<'a> {
         Self { data, pos: 0 }
     }
 
+    /// The position in bits.
+    pub(super) fn position(&self) -> usize {
+        self.pos
+    }
+
     pub(super) fn flag(&mut self) -> Option<bool> {
         let byte = self.data.get(self.pos / 8)?;
         let bit = byte >> (7 - self.pos % 8) & 1;
@@ -280,6 +285,7 @@ mod tests {
         let mut reader = BitReader::new(&data);
         let numbers = [0; 5].map(|_| reader.ue().unwrap());
         assert_eq!(numbers, [0, 1, 2, 3, 4]);
+        assert_eq!(reader.position(), 17);
         assert_eq!(reader.ue(), None);
 
         let mut reader = BitReader::new(&data);

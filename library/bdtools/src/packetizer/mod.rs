@@ -10,6 +10,7 @@
 mod aac;
 mod acm;
 mod av1;
+mod dialnorm;
 pub(crate) mod dovi;
 mod dvbsub;
 mod entry;
@@ -424,10 +425,10 @@ pub fn create(info: &AvStreamInfo, opts: &PacketizerOptions) -> Result<Box<dyn P
         }
         Id::PRORES => passthrough::prores(info, opts),
 
-        Id::AC3 => passthrough::audio(info, "A_AC3", None),
-        Id::EAC3 => passthrough::audio(info, "A_EAC3", None),
-        Id::DTS => passthrough::audio(info, "A_DTS", None),
-        Id::TRUEHD => passthrough::audio(info, "A_TRUEHD", None),
+        Id::AC3 => passthrough::audio(info, "A_AC3", dialnorm(opts, dialnorm::remove_ac3)),
+        Id::EAC3 => passthrough::audio(info, "A_EAC3", dialnorm(opts, dialnorm::remove_ac3)),
+        Id::DTS => passthrough::audio(info, "A_DTS", dialnorm(opts, dialnorm::remove_dts)),
+        Id::TRUEHD => passthrough::audio(info, "A_TRUEHD", dialnorm(opts, dialnorm::remove_truehd)),
         Id::MLP => passthrough::audio(info, "A_MLP", None),
         Id::MP1 => passthrough::audio(info, "A_MPEG/L1", None),
         Id::MP2 => passthrough::audio(info, "A_MPEG/L2", None),
@@ -465,6 +466,10 @@ pub fn create(info: &AvStreamInfo, opts: &PacketizerOptions) -> Result<Box<dyn P
     }
 }
 
+fn dialnorm(opts: &PacketizerOptions, remove: fn(&mut [u8])) -> Option<fn(&mut [u8])> {
+    opts.remove_dialnorm.then_some(remove)
+}
+
 /// The error for a codec that has no mapping.
 fn unsupported(info: &AvStreamInfo) -> Error {
     Error::Unsupported(format!("codec {} in Matroska", info.codec.name()))
@@ -474,3 +479,6 @@ fn unsupported(info: &AvStreamInfo) -> Error {
 fn invalid(info: &str) -> Error {
     Error::Invalid(format!("invalid {info}"))
 }
+
+#[cfg(test)]
+mod tests;
