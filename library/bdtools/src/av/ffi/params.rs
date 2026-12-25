@@ -16,19 +16,61 @@ use crate::av::stream_info::AvStreamInfo;
 /// Copies everything the library needs to know about a stream.
 pub fn stream_info(stream: &Stream<'_>) -> AvStreamInfo {
     // SAFETY: `stream` borrows its input, so the AVStream and its parameters, which libavformat
-    // allocates together with it, live and do not change during this function. `extradata` has
-    // `extradata_size` bytes. Fields are read through the raw pointers and copied.
+    // allocates together with it, live and do not change during this function. Fields are read
+    // through the raw pointers and copied.
     unsafe {
         let stream = stream.as_ptr();
-        let par = (*stream).codecpar.cast_const();
+        let coded = parameters_info((*stream).codecpar);
         AvStreamInfo {
             index: usize::try_from((*stream).index).unwrap_or(0),
             id: (*stream).id,
+            time_base: ratio((*stream).time_base),
+            start_time: Some((*stream).start_time).filter(|&time| time != sys::AV_NOPTS_VALUE),
+            sar: pixel_aspect_ratio(ratio((*stream).sample_aspect_ratio), coded.sar),
+            avg_frame_rate: ratio((*stream).avg_frame_rate),
+            r_frame_rate: ratio((*stream).r_frame_rate),
+            disposition: (*stream).disposition.cast_unsigned(),
+            metadata: dictionary((*stream).metadata),
+            ..coded
+        }
+    }
+}
+
+/// Describes the stream that an open encoder makes, for packets with the given time base.
+pub fn encoder_info(encoder: &codec::Context, time_base: (i32, i32)) -> AvStreamInfo {
+    let mut parameters = codec::Parameters::new();
+    // SAFETY: the context is valid. The parameters are owned by this function, and the call copies
+    // everything into them, extradata included.
+    unsafe {
+        assert!(!parameters.as_ptr().is_null(), "out of memory");
+        let result =
+            sys::avcodec_parameters_from_context(parameters.as_mut_ptr(), encoder.as_ptr());
+        assert!(result >= 0, "out of memory");
+        let coded = parameters_info(parameters.as_ptr());
+        AvStreamInfo {
+            time_base,
+            avg_frame_rate: ratio((*encoder.as_ptr()).framerate),
+            ..coded
+        }
+    }
+}
+
+/// What codec parameters say; the fields that belong to the container are empty.
+///
+/// # Safety
+///
+/// `par` points to valid parameters.
+unsafe fn parameters_info(par: *const sys::AVCodecParameters) -> AvStreamInfo {
+    // SAFETY: the caller guarantees valid parameters; `extradata` has `extradata_size` bytes.
+    unsafe {
+        AvStreamInfo {
+            index: 0,
+            id: 0,
             medium: (*par).codec_type.into(),
             codec: (*par).codec_id.into(),
             codec_tag: (*par).codec_tag,
-            time_base: ratio((*stream).time_base),
-            start_time: Some((*stream).start_time).filter(|&time| time != sys::AV_NOPTS_VALUE),
+            time_base: (0, 1),
+            start_time: None,
             extradata: bytes(
                 (*par).extradata,
                 usize::try_from((*par).extradata_size).unwrap_or(0),
@@ -39,12 +81,9 @@ pub fn stream_info(stream: &Stream<'_>) -> AvStreamInfo {
             format: (*par).format,
             width: unsigned((*par).width),
             height: unsigned((*par).height),
-            sar: pixel_aspect_ratio(
-                ratio((*stream).sample_aspect_ratio),
-                ratio((*par).sample_aspect_ratio),
-            ),
-            avg_frame_rate: ratio((*stream).avg_frame_rate),
-            r_frame_rate: ratio((*stream).r_frame_rate),
+            sar: pixel_aspect_ratio((0, 1), ratio((*par).sample_aspect_ratio)),
+            avg_frame_rate: (0, 1),
+            r_frame_rate: (0, 1),
             field_order: enum_value(&raw const (*par).field_order),
             color_range: enum_value(&raw const (*par).color_range),
             color_primaries: enum_value(&raw const (*par).color_primaries),
@@ -60,8 +99,8 @@ pub fn stream_info(stream: &Stream<'_>) -> AvStreamInfo {
             block_align: unsigned((*par).block_align),
             initial_padding: unsigned((*par).initial_padding),
             seek_preroll: unsigned((*par).seek_preroll),
-            disposition: (*stream).disposition.cast_unsigned(),
-            metadata: dictionary((*stream).metadata),
+            disposition: 0,
+            metadata: Vec::new(),
             side_data: coded_side_data(par),
         }
     }
@@ -181,7 +220,7 @@ fn pixel_aspect_ratio(container: (i32, i32), codec: (i32, i32)) -> (i32, i32) {
         .unwrap_or((0, 1))
 }
 
-fn ratio(value: sys::AVRational) -> (i32, i32) {
+pub(super) fn ratio(value: sys::AVRational) -> (i32, i32) {
     (value.num, value.den)
 }
 

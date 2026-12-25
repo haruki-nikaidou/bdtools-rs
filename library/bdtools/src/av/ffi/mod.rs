@@ -5,23 +5,40 @@
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::ptr;
 
-use ffmpeg_next::codec;
+use ffmpeg_next::codec as av_codec;
 use ffmpeg_next::ffi as sys;
 
 use crate::error::Error;
 
 mod bsf;
+mod codec;
+mod filter;
+mod frame;
 mod input;
+mod layout;
 mod output;
 mod params;
 
 pub use bsf::Bsf;
+pub use codec::{
+    AudioSettings, EncoderSettings, VideoSettings, has_fixed_frame_rates, open_encoder,
+    other_arrangement, pixel_format_name, sample_format_name, set_threads,
+    supported_channel_layouts, supported_pixel_formats, supported_sample_formats,
+    supported_sample_rates,
+};
+pub use filter::{Graph, GraphKind, PictureOutput, SampleOutput};
+pub use frame::{
+    clear_picture_type, complete_channel_layout, empty_frame, frame_duration, picture_format,
+    sample_count, sample_format, set_frame_duration,
+};
 pub use input::{
     PacketFlags, io_position, io_size, is_ts_discont, open_input_forced, packet_flags, seek_stream,
     set_discard,
 };
+pub use layout::channel_layout_name;
 pub use output::reset_codec_tag;
-pub use params::{pcm_parameters, stream_info};
+use params::ratio;
+pub use params::{encoder_info, pcm_parameters, stream_info};
 
 /// The names of all demuxers. A demuxer for several formats has one name with commas, such as
 /// `matroska,webm`.
@@ -48,7 +65,7 @@ pub fn libavformat_version() -> (u32, u32, u32) {
 }
 
 /// The descriptive name of a codec, such as `H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10`.
-pub fn codec_long_name(id: codec::Id) -> String {
+pub fn codec_long_name(id: av_codec::Id) -> String {
     let id = sys::AVCodecID::from(id);
     // SAFETY: the descriptor is a static object or null; both names are static strings or null.
     let name = unsafe {
@@ -64,7 +81,7 @@ pub fn codec_long_name(id: codec::Id) -> String {
 }
 
 /// The name of a codec profile, such as `High`. `None` when FFmpeg has no name for it.
-pub fn profile_name(id: codec::Id, profile: i32) -> Option<String> {
+pub fn profile_name(id: av_codec::Id, profile: i32) -> Option<String> {
     // SAFETY: the result is a static string or null.
     unsafe { text(sys::avcodec_profile_name(id.into(), profile)) }
 }
@@ -142,13 +159,16 @@ mod tests {
     #[test]
     fn codecs_and_profiles_have_names() {
         assert_eq!(
-            codec_long_name(codec::Id::H264),
+            codec_long_name(av_codec::Id::H264),
             "H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10"
         );
-        assert_eq!(codec_long_name(codec::Id::None), "none");
-        assert_eq!(profile_name(codec::Id::H264, 100).as_deref(), Some("High"));
-        assert_eq!(profile_name(codec::Id::H264, 12345), None);
-        assert_eq!(profile_name(codec::Id::SUBRIP, 0), None);
+        assert_eq!(codec_long_name(av_codec::Id::None), "none");
+        assert_eq!(
+            profile_name(av_codec::Id::H264, 100).as_deref(),
+            Some("High")
+        );
+        assert_eq!(profile_name(av_codec::Id::H264, 12345), None);
+        assert_eq!(profile_name(av_codec::Id::SUBRIP, 0), None);
     }
 
     #[test]

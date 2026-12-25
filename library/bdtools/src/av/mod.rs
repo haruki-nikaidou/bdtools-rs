@@ -8,7 +8,10 @@ use ffmpeg_next::log::{self, Level};
 
 use crate::error::Error;
 
+pub mod decode;
+pub mod encode;
 pub mod ffi;
+pub mod filter;
 pub mod io;
 pub mod matroska;
 pub mod stream_info;
