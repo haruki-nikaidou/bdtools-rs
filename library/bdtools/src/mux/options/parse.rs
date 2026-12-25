@@ -6,8 +6,8 @@ use std::path::PathBuf;
 
 use super::{
     AppendMapping, AppendMode, AttachmentList, AttachmentScope, ChapterSplit, ClusterLength,
-    PartRange, SegmentUidSource, SplitSpec, Sync, TimestampScale, TrackItem, TrackList,
-    TrackOptions, TrackSel,
+    CodecChoice, PartRange, SegmentUidSource, SplitSpec, Sync, TimestampScale, TrackItem,
+    TrackList, TrackOptions, TrackSel,
 };
 use crate::error::Error;
 use crate::lang::{self, Normalize, Tables};
@@ -195,6 +195,29 @@ fn set_track_option(
             put(&mut options.fix_bitstream_timing_information, switch())
         }
 
+        "video-codec" => put(&mut options.encode.video_codec, codec_choice(text)),
+        "audio-codec" => put(&mut options.encode.audio_codec, codec_choice(text)),
+        "codec-option" => {
+            let option = text.split_once('=').filter(|(name, _)| !name.is_empty());
+            option.map(|(name, value)| options.encode.options.push((name.into(), value.into())))
+        }
+        "crf" | "preset" => {
+            non_empty(text).map(|value| options.encode.options.push((flag.into(), value.into())))
+        }
+        "bitrate" => put(&mut options.encode.bit_rate, bit_rate(text)),
+        "pix-fmt" => put(
+            &mut options.encode.pix_fmt,
+            non_empty(text).map(str::to_owned),
+        ),
+        "video-filter" => put(
+            &mut options.encode.video_filter,
+            non_empty(text).map(str::to_owned),
+        ),
+        "audio-filter" => put(
+            &mut options.encode.audio_filter,
+            non_empty(text).map(str::to_owned),
+        ),
+
         "sub-charset" => put(&mut options.sub_charset, non_empty(text).map(str::to_owned)),
         _ => return Err(Error::Invalid(format!("--{flag} is not a track option"))),
     };
@@ -205,6 +228,35 @@ fn set_track_option(
 fn put<T>(field: &mut Option<T>, value: Option<T>) -> Option<()> {
     *field = value;
     field.is_some().then_some(())
+}
+
+/// `copy` or the name of an encoder.
+fn codec_choice(text: &str) -> Option<CodecChoice> {
+    Some(match non_empty(text)? {
+        "copy" => CodecChoice::Copy,
+        encoder => CodecChoice::Encoder(encoder.to_owned()),
+    })
+}
+
+/// `n[k|M]` bits per second, in units of 1000.
+fn bit_rate(text: &str) -> Option<u64> {
+    let (number, factor) = if let Some(number) = text.strip_suffix(['k', 'K']) {
+        (number, 1000)
+    } else if let Some(number) = text.strip_suffix('M') {
+        (number, 1_000_000)
+    } else {
+        (text, 1)
+    };
+    Ratio::parse(number)?.times(factor).filter(|&rate| rate > 0)
+}
+
+/// A number of threads, 0 to let libavcodec decide.
+pub fn threads(text: &str) -> Result<u32, Error> {
+    const MAX: u64 = 1024;
+    number(text)
+        .filter(|&threads| threads <= MAX)
+        .and_then(|threads| u32::try_from(threads).ok())
+        .ok_or_else(|| invalid("number of threads", text))
 }
 
 /// `d[,o[/p]]`: an offset in milliseconds and a factor.

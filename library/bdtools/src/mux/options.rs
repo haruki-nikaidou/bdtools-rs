@@ -90,6 +90,8 @@ pub struct GlobalOptions {
     pub no_bom: bool,
     pub flush_on_close: bool,
     pub probe_range_percentage: Option<f64>,
+    /// For every decoder and encoder; libavcodec decides when missing.
+    pub threads: Option<u32>,
 }
 
 impl GlobalOptions {
@@ -422,6 +424,89 @@ pub struct TrackOptions {
     pub fix_bitstream_timing_information: Option<bool>,
 
     pub sub_charset: Option<String>,
+
+    /// See [`InputSpec::encode_spec`].
+    pub encode: EncodeOptions,
+}
+
+/// The options about encoding as they were given. Options for all tracks can name an encoder for
+/// video and one for audio, so nothing here knows yet what it applies to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EncodeOptions {
+    pub video_codec: Option<CodecChoice>,
+    pub audio_codec: Option<CodecChoice>,
+    /// Names and values in the order they were given; the last value of a name counts.
+    pub options: Vec<(String, String)>,
+    pub bit_rate: Option<u64>,
+    pub pix_fmt: Option<String>,
+    pub video_filter: Option<String>,
+    pub audio_filter: Option<String>,
+}
+
+/// Whether a track is encoded again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodecChoice {
+    Copy,
+    /// The name of a libavcodec encoder.
+    Encoder(String),
+}
+
+/// How a track is encoded.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EncodeSpec {
+    /// The name of a libavcodec encoder.
+    pub encoder: String,
+    /// Options for the encoder; the last value of a name counts.
+    pub options: Vec<(String, String)>,
+    /// Bits per second.
+    pub bit_rate: Option<u64>,
+    /// The name of a pixel format; the one of the source when missing.
+    pub pix_fmt: Option<String>,
+    /// A libavfilter graph with one input and one output.
+    pub filter: Option<String>,
+}
+
+impl EncodeOptions {
+    /// These options, completed by the ones of `base` where they say nothing.
+    fn over(self, base: Self) -> Self {
+        let mut options = base.options;
+        options.extend(self.options);
+        Self {
+            video_codec: self.video_codec.or(base.video_codec),
+            audio_codec: self.audio_codec.or(base.audio_codec),
+            options,
+            bit_rate: self.bit_rate.or(base.bit_rate),
+            pix_fmt: self.pix_fmt.or(base.pix_fmt),
+            video_filter: self.video_filter.or(base.video_filter),
+            audio_filter: self.audio_filter.or(base.audio_filter),
+        }
+    }
+
+    /// The first option that makes no sense for a kind of track.
+    fn misplaced(&self, kind: TrackKind) -> Option<&'static str> {
+        let (video, audio) = (kind == TrackKind::Video, kind == TrackKind::Audio);
+        let flags = [
+            ("--video-codec", self.video_codec.is_some(), video),
+            ("--audio-codec", self.audio_codec.is_some(), audio),
+            ("--video-filter", self.video_filter.is_some(), video),
+            ("--audio-filter", self.audio_filter.is_some(), audio),
+            ("--pix-fmt", self.pix_fmt.is_some(), video),
+            ("--codec-option", !self.options.is_empty(), video || audio),
+            ("--bitrate", self.bit_rate.is_some(), video || audio),
+        ];
+        let (flag, ..) = flags.into_iter().find(|&(_, given, fits)| given && !fits)?;
+        Some(flag)
+    }
+
+    /// Whether anything but the choice of the encoder was given.
+    fn has_details(&self) -> bool {
+        let choice_only = Self {
+            video_codec: self.video_codec.clone(),
+            audio_codec: self.audio_codec.clone(),
+            ..Self::default()
+        };
+        *self != choice_only
+    }
 }
 
 impl TrackOptions {
@@ -499,6 +584,7 @@ impl TrackOptions {
                 .fix_bitstream_timing_information
                 .or(base.fix_bitstream_timing_information),
             sub_charset: self.sub_charset.or(base.sub_charset),
+            encode: self.encode.over(base.encode),
         }
     }
 
@@ -510,6 +596,8 @@ impl TrackOptions {
 
     /// The flag of the first option that only the FFmpeg reader can carry out.
     pub fn ffmpeg_only_flag(&self) -> Option<&'static str> {
+        let encodes =
+            |choice: &Option<CodecChoice>| matches!(choice, Some(CodecChoice::Encoder(_)));
         let flags = [
             ("--reduce-to-core", self.reduce_to_core),
             (
@@ -523,6 +611,8 @@ impl TrackOptions {
             ("--aac-is-sbr", self.aac_is_sbr.is_some()),
             ("--fourcc", self.fourcc.is_some()),
             ("--sub-charset", self.sub_charset.is_some()),
+            ("--video-codec", encodes(&self.encode.video_codec)),
+            ("--audio-codec", encodes(&self.encode.audio_codec)),
         ];
         let (flag, _) = flags.into_iter().find(|&(_, given)| given)?;
         Some(flag)
@@ -544,16 +634,52 @@ pub struct InputSpec {
 impl InputSpec {
     /// The options that apply to a track.
     pub fn track_options(&self, tid: u64) -> TrackOptions {
-        let of = |wanted: TrackSel| {
-            let mut options = TrackOptions::default();
-            for (selection, given) in &self.tracks {
-                if *selection == wanted {
-                    options = given.clone().over(options);
-                }
+        self.options_for(TrackSel::Id(tid))
+            .over(self.options_for(TrackSel::All))
+    }
+
+    /// The options that were given for exactly this selection.
+    fn options_for(&self, wanted: TrackSel) -> TrackOptions {
+        let mut options = TrackOptions::default();
+        for (selection, given) in &self.tracks {
+            if *selection == wanted {
+                options = given.clone().over(options);
             }
-            options
+        }
+        options
+    }
+
+    /// How a track of the given kind is encoded; `None` when it is copied.
+    ///
+    /// Options that name the track must make sense for it. Options for all tracks apply where
+    /// they can.
+    pub fn encode_spec(&self, tid: u64, kind: TrackKind) -> Result<Option<EncodeSpec>, Error> {
+        let own = self.options_for(TrackSel::Id(tid)).encode;
+        if let Some(flag) = own.misplaced(kind) {
+            return Err(Error::Invalid(format!(
+                "{flag} cannot be used for track {tid}, which is of another type"
+            )));
+        }
+        let has_own_details = own.has_details();
+        let options = own.over(self.options_for(TrackSel::All).encode);
+        let (choice, filter, pix_fmt) = match kind {
+            TrackKind::Video => (options.video_codec, options.video_filter, options.pix_fmt),
+            TrackKind::Audio => (options.audio_codec, options.audio_filter, None),
+            TrackKind::Subtitle | TrackKind::Button => return Ok(None),
         };
-        of(TrackSel::Id(tid)).over(of(TrackSel::All))
+        match choice {
+            Some(CodecChoice::Encoder(encoder)) => Ok(Some(EncodeSpec {
+                encoder,
+                options: options.options,
+                bit_rate: options.bit_rate,
+                pix_fmt,
+                filter,
+            })),
+            Some(CodecChoice::Copy) | None if has_own_details => Err(Error::Invalid(format!(
+                "there are encoding options for track {tid}, but it is not encoded"
+            ))),
+            Some(CodecChoice::Copy) | None => Ok(None),
+        }
     }
 
     /// See [`TrackOptions::ffmpeg_only_flag`].

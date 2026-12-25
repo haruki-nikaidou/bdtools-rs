@@ -168,6 +168,8 @@ fn global_options(args: &MergeArgs, tables: &Tables) -> Result<GlobalOptions, Er
             args.probe_range_percentage.as_deref(),
             parse::probe_range_percentage,
         )?,
+        // Only `encode` has the option.
+        threads: None,
     })
 }
 

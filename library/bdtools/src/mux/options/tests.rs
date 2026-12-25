@@ -456,3 +456,118 @@ fn the_output_name_can_ask_for_webm() {
     job.global.webm = true;
     assert!(job.is_webm());
 }
+
+/// Options as a command line gives them: flag and argument.
+fn input(options: &[(&str, &str)]) -> InputSpec {
+    let tables = Tables::builtin();
+    let parse = |&(flag, text): &(&str, &str)| {
+        parse::track_option(flag, text, &tables, Normalize::Canonical).unwrap()
+    };
+    InputSpec {
+        tracks: options.iter().map(parse).collect(),
+        ..InputSpec::default()
+    }
+}
+
+#[test]
+fn encoding_options_of_a_track_are_collected() {
+    let input = input(&[
+        ("crf", "-1:30"),
+        ("video-codec", "-1:libx265"),
+        ("audio-codec", "-1:flac"),
+        ("crf", "0:18"),
+        ("codec-option", "0:x265-params=aq-mode=3:hdr10=1"),
+        ("preset", "0:slow"),
+        ("video-codec", "0:libx264"),
+        ("bitrate", "0:1.5M"),
+        ("pix-fmt", "0:yuv420p10le"),
+        ("video-filter", "0:crop=10:20,scale=-2:720"),
+        ("audio-filter", "-1:aresample=44100"),
+        ("audio-codec", "2:copy"),
+    ]);
+    let option = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+    let video = EncodeSpec {
+        encoder: "libx264".into(),
+        // The last value of a name counts, so the one for all tracks comes first.
+        options: vec![
+            option("crf", "30"),
+            option("crf", "18"),
+            option("x265-params", "aq-mode=3:hdr10=1"),
+            option("preset", "slow"),
+        ],
+        bit_rate: Some(1_500_000),
+        pix_fmt: Some("yuv420p10le".into()),
+        filter: Some("crop=10:20,scale=-2:720".into()),
+    };
+    assert_eq!(input.encode_spec(0, TrackKind::Video).unwrap(), Some(video));
+    let audio = EncodeSpec {
+        encoder: "flac".into(),
+        options: vec![option("crf", "30")],
+        filter: Some("aresample=44100".into()),
+        ..EncodeSpec::default()
+    };
+    assert_eq!(input.encode_spec(1, TrackKind::Audio).unwrap(), Some(audio));
+    assert_eq!(input.encode_spec(2, TrackKind::Audio).unwrap(), None);
+    assert_eq!(input.encode_spec(3, TrackKind::Subtitle).unwrap(), None);
+    assert_eq!(input.ffmpeg_only_flag(), Some("--video-codec"));
+}
+
+#[test]
+fn copying_needs_no_encoder() {
+    let input = input(&[("video-codec", "0:copy"), ("audio-codec", "-1:copy")]);
+    assert_eq!(input.encode_spec(0, TrackKind::Video).unwrap(), None);
+    assert_eq!(input.encode_spec(1, TrackKind::Audio).unwrap(), None);
+    assert_eq!(input.ffmpeg_only_flag(), None);
+}
+
+#[test]
+fn encoding_options_must_fit_the_track() {
+    let cases = [
+        (
+            "video-codec",
+            "0:libx264",
+            TrackKind::Audio,
+            "--video-codec",
+        ),
+        (
+            "video-codec",
+            "0:copy",
+            TrackKind::Subtitle,
+            "--video-codec",
+        ),
+        ("audio-codec", "0:flac", TrackKind::Video, "--audio-codec"),
+        ("pix-fmt", "0:yuv420p", TrackKind::Audio, "--pix-fmt"),
+        ("crf", "0:20", TrackKind::Subtitle, "--codec-option"),
+        // Without an encoder the option would have no effect.
+        ("crf", "0:20", TrackKind::Video, "not encoded"),
+    ];
+    for (flag, text, kind, message) in cases {
+        let result = input(&[(flag, text)]).encode_spec(0, kind);
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(message), "{flag}: {error}");
+    }
+}
+
+#[test]
+fn encoding_values_are_checked() {
+    for (flag, text) in [
+        ("video-codec", "3:"),
+        ("codec-option", "3:crf"),
+        ("codec-option", "3:=5"),
+        ("crf", "3:"),
+        ("bitrate", "3:0"),
+        ("bitrate", "3:5G"),
+        ("bitrate", "3:-5k"),
+        ("pix-fmt", "3"),
+        ("audio-filter", "3:"),
+    ] {
+        assert_invalid(option(flag, text), text);
+    }
+    let bit_rate = |text| option("bitrate", text).unwrap().encode.bit_rate;
+    assert_eq!(bit_rate("3:640k"), Some(640_000));
+    assert_eq!(bit_rate("3:4000"), Some(4000));
+    assert_eq!(parse::threads("8").unwrap(), 8);
+    for text in ["", "-1", "x", "1025"] {
+        assert_invalid(parse::threads(text), text);
+    }
+}
