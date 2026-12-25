@@ -13,6 +13,7 @@ use bdtools::av::demux::Demuxer;
 use bdtools::av::ffi::{self, Bsf};
 use bdtools::av::io::{AvInput, ConcatReader, open};
 use bdtools::av::stream_info::AvStreamInfo;
+use bdtools::av::ts_repair::{Layout, RepairedStream};
 use bdtools::error::Error;
 use common::OUT;
 use ffmpeg_next::codec::packet::side_data::Type as SideData;
@@ -679,4 +680,21 @@ fn a_demuxer_reads_on_from_another_place() {
     assert!((90_000..=2 * 90_000).contains(&time), "{time}");
     demuxer.seek(0, 0, true).unwrap();
     assert!(first_video(&mut demuxer) <= 0);
+}
+
+#[test]
+fn a_correct_transport_stream_is_not_repaired() {
+    let path = common::hevc_ac3_ts();
+    let mut file = File::open(&path).unwrap();
+    assert_eq!(Layout::of(&mut file).unwrap(), Some(Layout::Plain));
+    let mut data = Vec::new();
+    RepairedStream::new(Box::new(file), Layout::Plain)
+        .read_to_end(&mut data)
+        .unwrap();
+    assert!(data == fs::read(&path).unwrap());
+
+    for path in [common::avc_aac_mp4(), common::ref_mkv(), common::subs_srt()] {
+        let mut file = File::open(&path).unwrap();
+        assert_eq!(Layout::of(&mut file).unwrap(), None, "{}", path.display());
+    }
 }

@@ -473,3 +473,78 @@ fn damaged_files_are_not_unknown() {
         Some(2)
     );
 }
+
+const BIG_BUCK_BUNNY: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../library/bdinfo/tests/fixtures/BigBuckBunny"
+);
+
+/// The stream file of the disc. Its packets without a payload have wrong continuity counters.
+fn disc_stream() -> PathBuf {
+    Path::new(BIG_BUCK_BUNNY).join("BDMV/STREAM/00000.m2ts")
+}
+
+#[test]
+fn transport_streams_from_discs_keep_all_pictures() {
+    let playlist = merge(
+        "av-disc-playlist.mkv",
+        &["--playlist", "00000", BIG_BUCK_BUNNY],
+    );
+    let expected = playlist.frames();
+    assert_eq!(expected[&1].len(), 722);
+    let hashes = |path: &Path| ["v:0", "a:0"].map(|stream| decoded(path, stream));
+    let expected_hashes = hashes(&playlist.path);
+
+    let timestamped = disc_stream();
+    let data = std::fs::read(&timestamped).expect("read the stream file");
+    let packets = data
+        .as_chunks::<192>()
+        .0
+        .iter()
+        .flat_map(|packet| &packet[4..]);
+    // The name does not tell the format.
+    let plain = out("av-disc-plain.bin");
+    std::fs::write(&plain, packets.copied().collect::<Vec<_>>()).expect("write a file");
+    // The second half begins inside a packet.
+    let halves = ["av-disc-half-1.m2ts", "av-disc-half-2.m2ts"].map(out);
+    let (first, second) = data.split_at(data.len() / 2 + 6);
+    std::fs::write(&halves[0], first).expect("write a file");
+    std::fs::write(&halves[1], second).expect("write a file");
+
+    let halves = ["(", text(&halves[0]), text(&halves[1]), ")"];
+    for (name, input) in [
+        ("av-disc-timestamped.mkv", &[text(&timestamped)][..]),
+        ("av-disc-plain.mkv", &[text(&plain)]),
+        ("av-disc-halves.mkv", &halves),
+    ] {
+        let muxed = merge(name, input);
+        assert!(muxed.frames() == expected, "{name}");
+        assert_eq!(hashes(&muxed.path), expected_hashes, "{name}");
+    }
+}
+
+#[test]
+fn a_gap_in_a_transport_stream_is_reported() {
+    let data = std::fs::read(disc_stream()).expect("read the stream file");
+    // Three packets of the video with a payload from the middle of the file.
+    let is_video = |packet: &[u8]| {
+        packet[5] & 0x1F == 0x10
+            && packet[6] == 0x11
+            && packet[5] & 0x40 == 0
+            && packet[7] & 0x10 != 0
+    };
+    let mut dropped = 0;
+    let mut damaged = Vec::with_capacity(data.len());
+    for (i, packet) in data.as_chunks::<192>().0.iter().enumerate() {
+        if i > data.len() / 192 / 2 && dropped < 3 && is_video(packet) {
+            dropped += 1;
+        } else {
+            damaged.extend_from_slice(packet);
+        }
+    }
+    let input = out("av-gap.m2ts");
+    std::fs::write(&input, damaged).expect("write a file");
+    let run = bdtools(&["merge", "-q", "-o", text(&out("av-gap.mkv")), text(&input)]);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(run.stderr.contains("corrupt packet(s)"), "{}", run.stderr);
+}

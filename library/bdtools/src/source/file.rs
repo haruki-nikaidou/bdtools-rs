@@ -7,6 +7,7 @@ use super::av::{PacketizedSource, track_plan};
 use super::{Source, open_reader};
 use crate::av::demux::{Demuxer, FRAME_RATE};
 use crate::av::io::{AvInput, PROBE_RANGE_PERCENTAGE};
+use crate::av::ts_repair::{Layout, RepairedStream};
 use crate::av::{self, PacketReader, ffi};
 use crate::context::Context;
 use crate::error::Error;
@@ -74,10 +75,15 @@ pub(super) fn open_demuxer(input: &InputSpec) -> Result<Demuxer, Error> {
         let (num, den) = ffi::reduce(num as i64, den as i64);
         options.push((FRAME_RATE, format!("{num}/{den}")));
     }
-    let av_input = match &input.paths[..] {
-        [path] => AvInput::Path(path.clone()),
-        _ => AvInput::Reader {
-            reader: open_reader(input)?,
+    let mut reader = open_reader(input)?;
+    let layout = Layout::of(&mut reader)?;
+    let av_input = match (layout, &input.paths[..]) {
+        (None, [path]) => AvInput::Path(path.clone()),
+        (layout, _) => AvInput::Reader {
+            reader: match layout {
+                Some(layout) => Box::new(RepairedStream::new(reader, layout)),
+                None => reader,
+            },
             name: file_name(input),
         },
     };

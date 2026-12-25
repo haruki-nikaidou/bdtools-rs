@@ -19,6 +19,7 @@ pub mod filter;
 pub mod io;
 pub mod matroska;
 pub mod stream_info;
+pub mod ts_repair;
 
 /// Prepares the FFmpeg libraries and sets how much they write to stderr: errors, with
 /// `verbosity` 1 also warnings, from 2 on also information.

@@ -8,11 +8,11 @@ use bdinfo::mpls::ClipRef;
 use ffmpeg_next::{Packet, codec, media};
 
 use super::SelectedPlaylist;
-use super::m2ts::StreamFile;
 use super::plan::{PlaylistPlan, TextStItem, clip_file_name};
 use crate::av::demux::{Demuxer, rescale, to_ns};
 use crate::av::io::AvInput;
 use crate::av::stream_info::AvStreamInfo;
+use crate::av::ts_repair::{Layout, RepairedStream};
 use crate::av::{self, PacketReader};
 use crate::error::Error;
 use crate::mux::options::FileOptions;
@@ -176,14 +176,17 @@ impl PlaylistReader {
 
     fn open_clip(&self, clip: &ClipRef) -> Result<OpenClip, Error> {
         let name = clip_file_name(clip);
-        let reader = self.disc.open_stream(clip).map_err(|err| match err {
+        let mut reader = self.disc.open_stream(clip).map_err(|err| match err {
             BdError::Io(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 BdError::MissingClipFile(name.clone())
             }
             err => err,
         })?;
+        if let Some(layout) = Layout::of(&mut reader)? {
+            reader = Box::new(RepairedStream::new(reader, layout));
+        }
         let input = AvInput::Reader {
-            reader: Box::new(StreamFile::new(reader)?),
+            reader,
             name: name.clone(),
         };
         let demuxer = Demuxer::open(input, Some(FORMAT), &self.options, false);
