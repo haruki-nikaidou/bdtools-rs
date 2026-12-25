@@ -14,6 +14,7 @@ pub mod propedit;
 pub mod report;
 pub mod rng;
 pub mod segmentinfo;
+pub mod source;
 pub mod tags;
 pub mod text;
 pub mod time;

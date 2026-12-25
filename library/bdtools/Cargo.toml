@@ -18,7 +18,5 @@ jiff.workspace = true
 mime_guess.workspace = true
 oxilangtag.workspace = true
 quick-xml.workspace = true
-thiserror.workspace = true
-
-[dev-dependencies]
 serde_json.workspace = true
+thiserror.workspace = true
