@@ -7,14 +7,18 @@
 //!
 //! The mapping of the codecs follows `libavformat/matroskaenc.c` of FFmpeg (LGPL-2.1-or-later).
 
+mod aac;
+mod acm;
 mod av1;
 pub(crate) mod dovi;
 mod dvbsub;
 mod entry;
+mod flac;
 mod h264;
 pub(crate) mod hevc;
 mod mpegvideo;
 pub(crate) mod nal;
+mod opus;
 mod order;
 mod passthrough;
 mod pgs;
@@ -25,6 +29,8 @@ mod textst;
 mod vfw;
 mod vobsub;
 mod vvc;
+mod wavpack;
+mod xiph;
 
 use std::collections::VecDeque;
 
@@ -412,6 +418,10 @@ pub fn create(info: &AvStreamInfo, opts: &PacketizerOptions) -> Result<Box<dyn P
         Id::VP8 => passthrough::video(info, opts, "V_VP8", Vec::new()),
         Id::VP9 => passthrough::video(info, opts, "V_VP9", Vec::new()),
         Id::FFV1 => passthrough::video(info, opts, "V_FFV1", info.extradata.clone()),
+        Id::THEORA => {
+            let private = xiph::theora_private(&info.extradata)?;
+            passthrough::video(info, opts, "V_THEORA", private)
+        }
         Id::PRORES => passthrough::prores(info, opts),
 
         Id::AC3 => passthrough::audio(info, "A_AC3", None),
@@ -432,7 +442,12 @@ pub fn create(info: &AvStreamInfo, opts: &PacketizerOptions) -> Result<Box<dyn P
         Id::PCM_S32BE => passthrough::pcm(info, "A_PCM/INT/BIG", 32),
         Id::PCM_F32LE => passthrough::pcm(info, "A_PCM/FLOAT/IEEE", 32),
         Id::PCM_F64LE => passthrough::pcm(info, "A_PCM/FLOAT/IEEE", 64),
+        Id::AAC => aac::create(info, opts),
+        Id::FLAC => flac::create(info),
+        Id::OPUS => opus::create(info),
+        Id::VORBIS => xiph::vorbis(info),
         Id::ALAC => passthrough::alac(info),
+        Id::WAVPACK => wavpack::create(info),
 
         Id::HDMV_PGS_SUBTITLE => pgs::create(info),
         Id::HDMV_TEXT_SUBTITLE => textst::create(info),
@@ -444,6 +459,7 @@ pub fn create(info: &AvStreamInfo, opts: &PacketizerOptions) -> Result<Box<dyn P
 
         _ => match info.medium {
             media::Type::Video => vfw::create(info, opts),
+            media::Type::Audio => acm::create(info),
             _ => Err(unsupported(info)),
         },
     }
