@@ -1,0 +1,5 @@
+library/bdinfo/tests/fixtures/golden/*.txt -text diff
+library/bdinfo/tests/fixtures/BigBuckBunny/** binary
+library/bdinfo/tests/fixtures/MultiPlaylist/** binary
+*.iso binary
+library/bdtools/spec/* -text

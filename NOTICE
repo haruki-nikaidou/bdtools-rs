@@ -1,0 +1,31 @@
+bdtools-rs
+==========
+
+bdtools-rs is free software, licensed under the GNU General Public License,
+version 3 or (at your option) any later version (GPL-3.0-or-later). The full
+license text is in the file LICENSE.
+
+library/bdinfo
+--------------
+
+library/bdinfo is a derivative work of
+
+  * bdinfo-rs, (c) 2026 bdinfo-rs contributors, and
+  * BDInfo, (c) 2010 Cinema Squid,
+
+both licensed under the GNU Lesser General Public License, version 2.1 or
+later (LGPL-2.1-or-later). It is used here under GPL-3.0-or-later, as section 3
+of the LGPL permits.
+
+library/bdtools
+---------------
+
+Parts of library/bdtools are adapted from FFmpeg, which is licensed under
+LGPL-2.1-or-later.
+
+Test fixtures
+-------------
+
+The fixtures under library/bdinfo/tests/fixtures are derived from
+"Big Buck Bunny", (c) 2008 Blender Foundation, www.bigbuckbunny.org, licensed
+under Creative Commons Attribution 3.0 (CC BY 3.0).
