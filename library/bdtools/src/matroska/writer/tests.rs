@@ -1,6 +1,7 @@
 //! Files are written to memory and read back with the reader of this crate.
 
 mod clusters;
+mod places;
 
 use std::io::Cursor;
 
