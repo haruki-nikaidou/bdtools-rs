@@ -114,12 +114,12 @@ fn unreadable_files_are_errors() {
 }
 
 #[test]
-fn a_warning_stays_off_stdout_and_leaves_the_exit_code() {
+fn a_warning_stays_off_stdout_and_exits_with_one() {
     let data = std::fs::read(common::ref_mkv()).expect("read a sample");
     let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("identify-cli-cut.mkv");
     std::fs::write(&file, &data[..data.len() / 2]).expect("write a file");
     let run = bdtools(&["identify", "-J", file.to_str().expect("UTF-8")]);
-    assert_eq!(run.code, Some(0));
+    assert_eq!(run.code, Some(1));
     assert!(run.stderr.starts_with("Warning: "), "{}", run.stderr);
     assert_eq!(json(&run)["warnings"].as_array().map(Vec::len), Some(1));
 }
