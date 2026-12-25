@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 
-use crate::ebml::{Element, decode_element, read_header};
+use crate::ebml::{Element, Span, decode_element, read_header};
 use crate::error::Error;
 use crate::matroska::schema::{self, ElementId, Kind, ids};
 
@@ -20,9 +20,18 @@ pub struct Level1 {
 }
 
 impl Level1 {
+    /// The same place as the span of a decoded element.
+    pub fn span(&self) -> Span {
+        Span {
+            pos: self.pos,
+            header_len: self.header_len,
+            size: self.size,
+        }
+    }
+
     /// The absolute offset of the payload.
     pub fn data_pos(&self) -> u64 {
-        self.pos + u64::from(self.header_len)
+        self.span().data_pos()
     }
 }
 
@@ -76,11 +85,7 @@ pub fn index_segment<R: Read + Seek>(r: &mut R, mode: ParseMode) -> Result<Segme
 
     let mut entries = Vec::new();
     let mut first_cluster = None;
-    while let Some(entry) = scanner.header(end)? {
-        if is_root(entry.id) {
-            // Another file was appended to a Segment of unknown size.
-            break;
-        }
+    while let Some(entry) = scanner.child(&[ids::SEGMENT], end)? {
         entries.push(entry);
         if entry.id == ids::CLUSTER {
             first_cluster.get_or_insert(entry.pos);
@@ -108,10 +113,6 @@ pub fn index_segment<R: Read + Seek>(r: &mut R, mode: ParseMode) -> Result<Segme
 
 fn segment_end(data_start: u64, size: Option<u64>, file_len: u64) -> u64 {
     size.map_or(file_len, |size| (data_start + size).min(file_len))
-}
-
-fn is_root(id: ElementId) -> bool {
-    schema::def(id).is_some_and(|def| def.is_root())
 }
 
 fn find_segment<R: Read + Seek>(scanner: &mut Scanner<R>) -> Result<Level1, Error> {
@@ -238,6 +239,20 @@ impl<R: Read + Seek> Scanner<R> {
             header_len: header.len,
             size: header.size,
         }))
+    }
+
+    /// Like [`Scanner::header`] for the next child of an element of unknown size, which also ends
+    /// before an element that cannot be inside it. `path` lists the open elements, outermost
+    /// first.
+    pub fn child(&mut self, path: &[ElementId], end: u64) -> Result<Option<Level1>, Error> {
+        let child = self.header(end)?;
+        if let Some(child) = child
+            && schema::ends_unknown_size(child.id, path)
+        {
+            self.seek(child.pos)?;
+            return Ok(None);
+        }
+        Ok(child)
     }
 
     /// Moves behind `element`, or to `end` when it claims to be longer than that.

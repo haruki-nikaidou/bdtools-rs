@@ -2,11 +2,11 @@
 
 use std::io::{Read, Seek};
 
-use crate::ebml::{Element, decode_element};
+use crate::ebml::{Element, Span, decode_element};
 use crate::error::Error;
 use crate::matroska::block::{BlockHeader, parse_block};
 use crate::matroska::index::{Level1, Scanner, SegmentIndex};
-use crate::matroska::schema::{self, ids};
+use crate::matroska::schema::ids;
 
 /// One SimpleBlock or BlockGroup. All times are nanoseconds.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,13 +62,53 @@ pub struct ClusterReader<R> {
     buf: Vec<u8>,
 }
 
+/// What the blocks of a Cluster need to know about it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ClusterHead {
+    /// The absolute offset of the Cluster.
+    pub pos: u64,
+    /// The Timestamp in Segment ticks, once it was read.
+    pub timestamp: Option<u64>,
+    pub timestamp_scale: u64,
+}
+
 #[derive(Clone, Copy)]
 struct OpenCluster {
-    pos: u64,
-    /// The end of the Cluster, or of the Segment when the size is unknown.
-    end: u64,
-    size_known: bool,
-    timestamp: Option<u64>,
+    head: ClusterHead,
+    bounds: ClusterBounds,
+}
+
+/// Where a Cluster ends.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ClusterBounds {
+    /// At this offset.
+    Known(u64),
+    /// Before the next element that cannot be inside a Cluster, at the latest at this offset.
+    Unknown(u64),
+}
+
+impl ClusterBounds {
+    pub fn new(cluster: &Level1, segment_end: u64) -> Self {
+        match cluster.size {
+            Some(size) => Self::Known((cluster.data_pos() + size).min(segment_end)),
+            None => Self::Unknown(segment_end),
+        }
+    }
+
+    /// The offset that no child reaches beyond.
+    pub fn end(self) -> u64 {
+        match self {
+            Self::Known(end) | Self::Unknown(end) => end,
+        }
+    }
+
+    /// The next child of the Cluster; `None` at its end.
+    pub fn child<R: Read + Seek>(self, scanner: &mut Scanner<R>) -> Result<Option<Level1>, Error> {
+        match self {
+            Self::Known(end) => scanner.header(end),
+            Self::Unknown(end) => scanner.child(&[ids::SEGMENT, ids::CLUSTER], end),
+        }
+    }
 }
 
 impl<R: Read + Seek> ClusterReader<R> {
@@ -107,151 +147,133 @@ impl<R: Read + Seek> ClusterReader<R> {
 
     fn read_block(&mut self) -> Result<Option<BlockRecord>, Error> {
         loop {
-            let Some(cluster) = self.cluster else {
+            let Some(cluster) = &mut self.cluster else {
                 self.cluster = self.next_cluster()?;
                 if self.cluster.is_none() {
                     return Ok(None);
                 }
                 continue;
             };
-            let Some(child) = self.scanner.header(cluster.end)? else {
+            let Some(child) = cluster.bounds.child(&mut self.scanner)? else {
                 self.cluster = None;
                 continue;
             };
-            if !cluster.size_known
-                && schema::ends_unknown_size(child.id, &[ids::SEGMENT, ids::CLUSTER])
-            {
-                self.scanner.seek(child.pos)?;
-                self.cluster = None;
-                continue;
-            }
+            let end = cluster.bounds.end();
             match child.id {
                 ids::TIMESTAMP => {
-                    let timestamp = self.scanner.load(&child, cluster.end)?.as_uint();
-                    self.cluster = Some(OpenCluster {
-                        timestamp,
-                        ..cluster
-                    });
+                    cluster.head.timestamp = self.scanner.load(&child, end)?.as_uint();
                 }
-                ids::SIMPLE_BLOCK => return self.simple_block(&cluster, &child).map(Some),
-                ids::BLOCK_GROUP => return self.block_group(&cluster, &child).map(Some),
-                _ => self.scanner.skip(&child, cluster.end)?,
+                ids::SIMPLE_BLOCK => {
+                    self.scanner.read_element(&child, end, &mut self.buf)?;
+                    let data = &self.buf[usize::from(child.header_len)..];
+                    return simple_block_record(data, &child.span(), &cluster.head).map(Some);
+                }
+                ids::BLOCK_GROUP => {
+                    self.scanner.read_element(&child, end, &mut self.buf)?;
+                    let group = decode_element(&self.buf, child.pos)?;
+                    return block_group_record(&group, child.pos, &cluster.head).map(Some);
+                }
+                _ => self.scanner.skip(&child, end)?,
             }
         }
     }
 
     /// Moves into the next Cluster, over any other elements.
     fn next_cluster(&mut self) -> Result<Option<OpenCluster>, Error> {
-        while let Some(element) = self.scanner.header(self.segment_end)? {
+        while let Some(element) = self.scanner.child(&[ids::SEGMENT], self.segment_end)? {
             if element.id == ids::CLUSTER {
-                let end = element
-                    .size
-                    .map_or(self.segment_end, |size| element.data_pos() + size);
                 return Ok(Some(OpenCluster {
-                    pos: element.pos,
-                    end: end.min(self.segment_end),
-                    size_known: element.size.is_some(),
-                    timestamp: None,
+                    head: ClusterHead {
+                        pos: element.pos,
+                        timestamp: None,
+                        timestamp_scale: self.timestamp_scale,
+                    },
+                    bounds: ClusterBounds::new(&element, self.segment_end),
                 }));
-            }
-            if schema::def(element.id).is_some_and(|def| def.is_root()) {
-                // Another file was appended to a Segment of unknown size.
-                return Ok(None);
             }
             self.scanner.skip(&element, self.segment_end)?;
         }
         Ok(None)
     }
+}
 
-    fn simple_block(
-        &mut self,
-        cluster: &OpenCluster,
-        element: &Level1,
-    ) -> Result<BlockRecord, Error> {
-        self.scanner
-            .read_element(element, cluster.end, &mut self.buf)?;
-        let data = &self.buf[usize::from(element.header_len)..];
-        let (header, ranges) =
-            parse_block(data, true).map_err(|err| err.offset_by(element.data_pos()))?;
-        Ok(BlockRecord {
-            track: header.track,
-            timestamp: self.timestamp(cluster, element, &header)?,
-            block_duration: None,
-            keyframe: header.keyframe,
-            discardable: header.discardable,
-            frames: ranges
-                .into_iter()
-                .map(|range| data[range].to_vec())
-                .collect(),
-            additions: Vec::new(),
-            discard_padding: None,
-            codec_state: None,
-            reference_count: 0,
-            simple: true,
-            block_pos: element.pos,
-            cluster_pos: cluster.pos,
-        })
-    }
+/// Reads the payload `data` of the SimpleBlock at `span`.
+pub(crate) fn simple_block_record(
+    data: &[u8],
+    span: &Span,
+    cluster: &ClusterHead,
+) -> Result<BlockRecord, Error> {
+    let (header, ranges) = parse_block(data, true).map_err(|err| err.offset_by(span.data_pos()))?;
+    Ok(BlockRecord {
+        track: header.track,
+        timestamp: timestamp(cluster, span.pos, &header)?,
+        block_duration: None,
+        keyframe: header.keyframe,
+        discardable: header.discardable,
+        frames: ranges
+            .into_iter()
+            .map(|range| data[range].to_vec())
+            .collect(),
+        additions: Vec::new(),
+        discard_padding: None,
+        codec_state: None,
+        reference_count: 0,
+        simple: true,
+        block_pos: span.pos,
+        cluster_pos: cluster.pos,
+    })
+}
 
-    fn block_group(
-        &mut self,
-        cluster: &OpenCluster,
-        element: &Level1,
-    ) -> Result<BlockRecord, Error> {
-        self.scanner
-            .read_element(element, cluster.end, &mut self.buf)?;
-        let group = decode_element(&self.buf, element.pos)?;
-        let block = group.find(ids::BLOCK).ok_or_else(|| Error::Ebml {
-            pos: element.pos,
-            msg: "BlockGroup has no Block".to_owned(),
-        })?;
-        let data = block.as_binary().unwrap_or_default();
-        let data_pos = block
-            .span
-            .map_or(element.pos, |span| span.pos + u64::from(span.header_len));
-        let (header, ranges) = parse_block(data, false).map_err(|err| err.offset_by(data_pos))?;
-        let references = group.find_all(ids::REFERENCE_BLOCK).count();
-        Ok(BlockRecord {
-            track: header.track,
-            timestamp: self.timestamp(cluster, element, &header)?,
-            block_duration: group
-                .uint_of(ids::BLOCK_DURATION)
-                .map(|ticks| ticks.saturating_mul(self.timestamp_scale)),
-            keyframe: references == 0,
-            discardable: false,
-            frames: ranges
-                .into_iter()
-                .map(|range| data[range].to_vec())
-                .collect(),
-            additions: group
-                .find(ids::BLOCK_ADDITIONS)
-                .map_or_else(Vec::new, additions),
-            discard_padding: group.int_of(ids::DISCARD_PADDING),
-            codec_state: group.binary_of(ids::CODEC_STATE).map(<[u8]>::to_vec),
-            reference_count: u8::try_from(references).unwrap_or(u8::MAX),
-            simple: false,
-            block_pos: element.pos,
-            cluster_pos: cluster.pos,
-        })
-    }
+/// Reads the BlockGroup that was found at `pos`.
+pub(crate) fn block_group_record(
+    group: &Element,
+    pos: u64,
+    cluster: &ClusterHead,
+) -> Result<BlockRecord, Error> {
+    let block = group.find(ids::BLOCK).ok_or_else(|| Error::Ebml {
+        pos,
+        msg: "BlockGroup has no Block".to_owned(),
+    })?;
+    let data = block.as_binary().unwrap_or_default();
+    let data_pos = block.span.map_or(pos, |span| span.data_pos());
+    let (header, ranges) = parse_block(data, false).map_err(|err| err.offset_by(data_pos))?;
+    let references = group.find_all(ids::REFERENCE_BLOCK).count();
+    Ok(BlockRecord {
+        track: header.track,
+        timestamp: timestamp(cluster, pos, &header)?,
+        block_duration: group
+            .uint_of(ids::BLOCK_DURATION)
+            .map(|ticks| ticks.saturating_mul(cluster.timestamp_scale)),
+        keyframe: references == 0,
+        discardable: false,
+        frames: ranges
+            .into_iter()
+            .map(|range| data[range].to_vec())
+            .collect(),
+        additions: group
+            .find(ids::BLOCK_ADDITIONS)
+            .map_or_else(Vec::new, additions),
+        discard_padding: group.int_of(ids::DISCARD_PADDING),
+        codec_state: group.binary_of(ids::CODEC_STATE).map(<[u8]>::to_vec),
+        reference_count: u8::try_from(references).unwrap_or(u8::MAX),
+        simple: false,
+        block_pos: pos,
+        cluster_pos: cluster.pos,
+    })
+}
 
-    fn timestamp(
-        &self,
-        cluster: &OpenCluster,
-        block: &Level1,
-        header: &BlockHeader,
-    ) -> Result<i64, Error> {
-        let error = |msg: &str| Error::Ebml {
-            pos: block.pos,
-            msg: msg.to_owned(),
-        };
-        let base = cluster
-            .timestamp
-            .ok_or_else(|| error("the block comes before the Timestamp of its Cluster"))?;
-        let ticks = i128::from(base) + i128::from(header.rel_timestamp);
-        i64::try_from(ticks * i128::from(self.timestamp_scale))
-            .map_err(|_| error("the timestamp of the block is out of range"))
-    }
+/// The timestamp in nanoseconds of the block at `pos`.
+fn timestamp(cluster: &ClusterHead, pos: u64, header: &BlockHeader) -> Result<i64, Error> {
+    let error = |msg: &str| Error::Ebml {
+        pos,
+        msg: msg.to_owned(),
+    };
+    let base = cluster
+        .timestamp
+        .ok_or_else(|| error("the block comes before the Timestamp of its Cluster"))?;
+    let ticks = i128::from(base) + i128::from(header.rel_timestamp);
+    i64::try_from(ticks * i128::from(cluster.timestamp_scale))
+        .map_err(|_| error("the timestamp of the block is out of range"))
 }
 
 fn additions(block_additions: &Element) -> Vec<(u64, Vec<u8>)> {

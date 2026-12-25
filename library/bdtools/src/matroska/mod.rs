@@ -16,5 +16,5 @@ pub mod load;
 pub mod schema;
 pub mod tags;
 #[cfg(test)]
-mod test_segment;
+pub(crate) mod test_segment;
 pub mod track;

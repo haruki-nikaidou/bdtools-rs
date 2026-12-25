@@ -21,6 +21,13 @@ pub struct Span {
     pub size: Option<u64>,
 }
 
+impl Span {
+    /// The absolute offset of the payload.
+    pub fn data_pos(&self) -> u64 {
+        self.pos + u64::from(self.header_len)
+    }
+}
+
 /// The payload of an element.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {

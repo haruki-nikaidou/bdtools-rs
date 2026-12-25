@@ -2,6 +2,7 @@
 
 pub mod ebml;
 pub mod error;
+pub mod info;
 pub mod matroska;
 pub mod report;
 pub mod rng;
