@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use super::chapters::seconds_to_ticks;
+pub use crate::mpls::normalize_playlist_name;
 use crate::scan::PlaylistSummary;
 
 /// Upper limit for [`PlaylistFilter::short_playlist_seconds`] as user input: one
@@ -268,17 +269,6 @@ pub fn named_selection(playlists: &[PlaylistSummary], requested: &[String]) -> V
         }
     }
     names
-}
-
-/// Upper case, with `.MPLS` appended when there is no `.` in the name. This copy
-/// is replaced by a re-export of the function in the `mpls` module once that is
-/// in the crate.
-fn normalize_playlist_name(name: &str) -> String {
-    let mut name = name.to_ascii_uppercase();
-    if !name.contains('.') {
-        name.push_str(".MPLS");
-    }
-    name
 }
 
 #[cfg(test)]
