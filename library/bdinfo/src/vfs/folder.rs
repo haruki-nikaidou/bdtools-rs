@@ -52,6 +52,52 @@ impl FolderFs {
         Ok(Some(directory))
     }
 
+    /// Lists the items for which `is_wanted`, given whether the item is a
+    /// directory, is true.
+    fn list_where(&self, dir: &[&str], is_wanted: impl Fn(bool) -> bool) -> io::Result<Vec<Entry>> {
+        let Some(directory) = self.directory(dir)? else {
+            return Ok(Vec::new());
+        };
+        let listing = read_listing(&directory)?
+            .filter(|item| item.as_ref().map_or(true, |&(_, is_dir)| is_wanted(is_dir)));
+        Ok(collect_entries(&directory, listing, |path, error| {
+            self.record(path, error);
+        }))
+    }
+
+    /// Adds the files called `name` in `directory` and below it to `found`. `path`
+    /// is where `directory` is on the disc.
+    fn find_below(
+        &self,
+        directory: &Path,
+        path: &mut Vec<String>,
+        name: &str,
+        found: &mut Vec<Vec<String>>,
+    ) -> io::Result<()> {
+        for item in read_listing(directory)? {
+            let (item, is_dir) = match item {
+                Ok(found) => found,
+                Err(error) => {
+                    self.record(directory, error);
+                    continue;
+                }
+            };
+            path.push(name_of(&item));
+            if is_dir {
+                if let Err(error) = self.find_below(&item, path, name, found) {
+                    self.record(&item, error);
+                }
+            } else if name_of(&item).eq_ignore_ascii_case(name) {
+                match fs::metadata(&item) {
+                    Ok(_) => found.push(path.clone()),
+                    Err(error) => self.record(&item, error),
+                }
+            }
+            path.pop();
+        }
+        Ok(())
+    }
+
     fn record(&self, path: &Path, error: io::Error) {
         self.errors
             .lock()
@@ -70,16 +116,21 @@ impl DiscFs for FolderFs {
     }
 
     fn list(&self, dir: &[&str]) -> io::Result<Vec<Entry>> {
-        let Some(directory) = self.directory(dir)? else {
-            return Ok(Vec::new());
-        };
-        let listing = fs::read_dir(&directory)?.map(|entry| {
-            let entry = entry?;
-            Ok((entry.path(), entry.file_type()?.is_dir()))
-        });
-        Ok(collect_entries(&directory, listing, |path, error| {
-            self.record(path, error);
-        }))
+        self.list_where(dir, |_| true)
+    }
+
+    fn list_dirs(&self, dir: &[&str]) -> io::Result<Vec<String>> {
+        let entries = self.list_where(dir, |is_dir| is_dir)?;
+        Ok(entries.into_iter().map(|entry| entry.name).collect())
+    }
+
+    fn find_files(&self, dir: &[&str], name: &str) -> io::Result<Vec<Vec<String>>> {
+        let mut found = Vec::new();
+        if let Some(directory) = self.directory(dir)? {
+            let mut path = dir.iter().map(|&part| part.to_owned()).collect();
+            self.find_below(&directory, &mut path, name, &mut found)?;
+        }
+        Ok(found)
     }
 
     fn open(&self, path: &[&str]) -> io::Result<Box<dyn ReadSeek + Send>> {
@@ -111,6 +162,14 @@ pub(super) fn open_sequential(path: &Path) -> io::Result<File> {
 #[cfg(not(windows))]
 pub(super) fn open_sequential(path: &Path) -> io::Result<File> {
     File::open(path)
+}
+
+/// Lists a directory as pairs of a path and whether it is a directory.
+fn read_listing(dir: &Path) -> io::Result<impl Iterator<Item = io::Result<(PathBuf, bool)>>> {
+    Ok(fs::read_dir(dir)?.map(|entry| {
+        let entry = entry?;
+        Ok((entry.path(), entry.file_type()?.is_dir()))
+    }))
 }
 
 /// Turns the `(path, is directory)` pairs of a listing of `dir` into entries. An
@@ -425,6 +484,42 @@ mod tests {
             .unwrap();
         assert_eq!(parent_of(filesystem_root), None);
         assert!(!name_of(filesystem_root).is_empty());
+    }
+
+    #[test]
+    fn files_are_found_at_any_depth() {
+        let tree = TempTree::disc();
+        fs::write(tree.root.join("bdmv/STREAM/sub/NOTES.TXT"), b"n").unwrap();
+        let disc = tree.open("").unwrap();
+        let mut found = disc.find_files(&["BDMV"], "notes.txt").unwrap();
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                vec!["BDMV", "STREAM", "notes.txt"],
+                vec!["BDMV", "STREAM", "sub", "NOTES.TXT"]
+            ]
+        );
+        assert!(disc.find_files(&["nope"], "notes.txt").unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_link_is_recorded_only_where_its_size_is_wanted() {
+        let tree = TempTree::disc();
+        std::os::unix::fs::symlink("nowhere", tree.root.join("bdmv/broken.txt")).unwrap();
+        let disc = tree.open("").unwrap();
+        let mut directories = disc.list_dirs(&["BDMV"]).unwrap();
+        directories.sort();
+        assert_eq!(directories, ["PlayList", "STREAM", "clipinf"]);
+        assert!(!disc.find_files(&[], "00000.mpls").unwrap().is_empty());
+        assert!(disc.take_errors().is_empty());
+
+        assert!(disc.find_files(&[], "broken.txt").unwrap().is_empty());
+        assert_eq!(disc.list(&["BDMV"]).unwrap().len(), 4);
+        let broken = tree.root.join("bdmv/broken.txt");
+        let files: Vec<_> = disc.take_errors().into_iter().map(|e| e.file).collect();
+        assert_eq!(files, [broken.to_string_lossy(), broken.to_string_lossy()]);
     }
 
     #[test]

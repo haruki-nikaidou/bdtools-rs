@@ -48,6 +48,33 @@ pub trait DiscFs: Send + Sync + std::fmt::Debug {
     /// arbitrary. A directory that does not exist lists as empty.
     fn list(&self, dir: &[&str]) -> io::Result<Vec<Entry>>;
 
+    /// Lists the names of the directories in a directory, like
+    /// [`list`](Self::list). The files in it are not examined, so unreadable ones
+    /// are not reported.
+    fn list_dirs(&self, dir: &[&str]) -> io::Result<Vec<String>> {
+        let entries = self.list(dir)?.into_iter();
+        Ok(entries
+            .filter(|entry| entry.is_dir)
+            .map(|entry| entry.name)
+            .collect())
+    }
+
+    /// Finds the files called `name` in a directory and all directories below it,
+    /// in the order of the listings, and returns their paths from the disc root.
+    /// Only a failure to list `dir` itself is an error.
+    fn find_files(&self, dir: &[&str], name: &str) -> io::Result<Vec<Vec<String>>> {
+        let mut found = Vec::new();
+        for entry in self.list(dir)? {
+            let path = [dir, &[entry.name.as_str()]].concat();
+            if entry.is_dir {
+                found.extend(self.find_files(&path, name)?);
+            } else if entry.name.eq_ignore_ascii_case(name) {
+                found.push(path.into_iter().map(str::to_owned).collect());
+            }
+        }
+        Ok(found)
+    }
+
     /// Opens a file with a cursor of its own. A file that does not exist is an
     /// error of kind [`io::ErrorKind::NotFound`].
     fn open(&self, path: &[&str]) -> io::Result<Box<dyn ReadSeek + Send>>;
@@ -145,7 +172,7 @@ fn lookup<T: Copy>(table: &[(&str, T)], name: &str) -> Option<T> {
 
 /// Picks the item called `wanted`, else the first one whose name differs from it
 /// only in ASCII case.
-fn find_named<T>(
+pub(crate) fn find_named<T>(
     items: impl Iterator<Item = T> + Clone,
     name: impl Fn(&T) -> &str,
     wanted: &str,
@@ -157,7 +184,7 @@ fn find_named<T>(
     })
 }
 
-fn not_found(path: &[&str]) -> io::Error {
+pub(crate) fn not_found(path: &[&str]) -> io::Error {
     let message = format!("{} is not on the disc", path.join("/"));
     io::Error::new(io::ErrorKind::NotFound, message)
 }

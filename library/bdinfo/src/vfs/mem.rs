@@ -43,13 +43,14 @@ impl MemFs {
         }
     }
 
+    /// Adds a directory and those on the way to it, unless they are there.
+    pub fn add_dir(&mut self, dirs: &[&str]) {
+        self.directory_mut(dirs);
+    }
+
     /// Adds a file, creating the directories on the way to it.
     pub fn add_file(&mut self, dirs: &[&str], name: &str, data: impl Into<Arc<[u8]>>) {
-        let mut nodes = &mut self.root;
-        for &dir in dirs {
-            nodes = subdirectory(nodes, dir);
-        }
-        nodes.push(Node {
+        self.directory_mut(dirs).push(Node {
             name: name.to_owned(),
             kind: NodeKind::File(MemFile {
                 data: data.into(),
@@ -65,11 +66,8 @@ impl MemFs {
     #[must_use]
     pub fn with_read_fault(mut self, path: &[&str], offset: u64) -> Self {
         let (name, dirs) = path.split_last().expect("a path to a file");
-        let mut nodes = &mut self.root;
-        for &dir in dirs {
-            nodes = subdirectory(nodes, dir);
-        }
-        let file = nodes
+        let file = self
+            .directory_mut(dirs)
             .iter_mut()
             .find_map(|node| match &mut node.kind {
                 NodeKind::File(file) if node.name.eq_ignore_ascii_case(name) => Some(file),
@@ -78,6 +76,14 @@ impl MemFs {
             .expect("the file was added");
         file.fault = Some(offset);
         self
+    }
+
+    fn directory_mut(&mut self, path: &[&str]) -> &mut Vec<Node> {
+        let mut nodes = &mut self.root;
+        for name in path {
+            nodes = subdirectory(nodes, name);
+        }
+        nodes
     }
 
     fn directory(&self, path: &[&str]) -> Option<&[Node]> {
