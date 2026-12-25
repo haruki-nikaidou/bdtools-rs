@@ -12,7 +12,7 @@ use crate::error::ScanError;
 
 mod folder;
 mod mem;
-#[allow(dead_code, reason = "nothing reads images yet")]
+#[allow(dead_code, reason = "nothing opens images yet")]
 mod udf;
 mod volume_label;
 

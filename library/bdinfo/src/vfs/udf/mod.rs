@@ -7,11 +7,22 @@
 //! Images may be damaged or hostile. A structure that does not parse is `None`,
 //! and everything a structure can make the reader repeat is capped.
 
+use std::io;
+
+use super::ReadSeek;
+
 mod cs0;
 mod descriptor;
 mod fid;
 mod icb;
+mod reader;
 mod tag;
 
 #[cfg(test)]
 mod testing;
+
+/// A source of independent readers over the same image.
+pub trait IsoReader: std::fmt::Debug + Send + Sync {
+    /// Opens a reader with a cursor of its own.
+    fn open(&self) -> io::Result<Box<dyn ReadSeek + Send>>;
+}
