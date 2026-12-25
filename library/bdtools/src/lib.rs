@@ -9,6 +9,7 @@ pub mod error;
 pub mod info;
 pub mod lang;
 pub mod matroska;
+pub mod mux;
 pub mod propedit;
 pub mod report;
 pub mod rng;

@@ -39,23 +39,54 @@ const NTSC_RATES: [(Ratio, Ratio); 3] = [
 ];
 
 /// A non-negative fraction; the denominator is never 0.
-#[derive(Clone, Copy)]
-struct Ratio {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ratio {
     num: u64,
     den: u64,
 }
 
 impl Ratio {
+    pub const ONE: Self = Self::new(1, 1);
+
     const fn new(num: u64, den: u64) -> Self {
         Self { num, den }
+    }
+
+    /// Parses a decimal number, or two of them with a slash in between. The result is in lowest
+    /// terms.
+    pub fn parse(s: &str) -> Option<Self> {
+        let (num, den) = s.split_once('/').unwrap_or((s, "1"));
+        let (num, den) = (parse_ratio(num)?, parse_ratio(den)?);
+        // The divisor swaps its two sides.
+        let mut a = u128::from(num.num) * u128::from(den.den);
+        let mut b = u128::from(num.den) * u128::from(den.num);
+        if b == 0 {
+            return None;
+        }
+        let (num, den) = (a, b);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        Some(Self::new(
+            u64::try_from(num / a).ok()?,
+            u64::try_from(den / a).ok()?,
+        ))
+    }
+
+    pub fn num(self) -> u64 {
+        self.num
+    }
+
+    pub fn den(self) -> u64 {
+        self.den
     }
 
     fn equals(self, other: Self) -> bool {
         u128::from(self.num) * u128::from(other.den) == u128::from(other.num) * u128::from(self.den)
     }
 
-    /// `self * factor`, rounded to the nearest integer.
-    fn times(self, factor: u64) -> Option<u64> {
+    /// `self * factor`, rounded to the nearest integer; `None` when that is too large.
+    pub fn times(self, factor: u64) -> Option<u64> {
         let den = u128::from(self.den);
         let product = u128::from(self.num) * u128::from(factor);
         u64::try_from((product + den / 2) / den).ok()
