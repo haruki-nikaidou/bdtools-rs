@@ -2,6 +2,7 @@
 
 pub mod attachment;
 pub mod av;
+pub mod bluray;
 pub mod chapters;
 pub mod context;
 pub mod ebml;
