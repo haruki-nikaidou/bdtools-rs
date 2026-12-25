@@ -3,11 +3,16 @@
 //! Every mode has one function. Output files are created only when there is something to write.
 
 mod attachments;
+mod av_out;
 mod chapters;
 mod cues;
 mod cuesheet;
+mod raw;
 mod tags;
+mod textst;
 mod timestamps;
+mod tracks;
+mod vobsub;
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -31,6 +36,7 @@ pub use cues::cues;
 pub use cuesheet::cuesheet;
 pub use tags::tags;
 pub use timestamps::timestamps_v2;
+pub use tracks::{TrackJob, TrackMode, tracks};
 
 /// Where the data of one track goes.
 #[derive(Debug, Clone, PartialEq, Eq)]

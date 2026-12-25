@@ -10,6 +10,7 @@ use crate::error::Error;
 
 pub mod ffi;
 pub mod io;
+pub mod matroska;
 pub mod stream_info;
 
 /// Prepares the FFmpeg libraries and sets how much they write to stderr: errors, with

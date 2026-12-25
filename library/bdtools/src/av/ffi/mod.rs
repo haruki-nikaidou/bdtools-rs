@@ -12,6 +12,7 @@ use crate::error::Error;
 
 mod bsf;
 mod input;
+mod output;
 mod params;
 
 pub use bsf::Bsf;
@@ -19,6 +20,7 @@ pub use input::{
     PacketFlags, io_position, io_size, is_ts_discont, open_input_forced, packet_flags, seek_stream,
     set_discard,
 };
+pub use output::reset_codec_tag;
 pub use params::{pcm_parameters, stream_info};
 
 /// The names of all demuxers. A demuxer for several formats has one name with commas, such as
