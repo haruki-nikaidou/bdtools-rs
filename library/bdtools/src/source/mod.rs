@@ -4,6 +4,7 @@ mod codec;
 mod matroska;
 #[cfg(test)]
 mod tests;
+pub mod transcode;
 
 use std::io::{Read, Seek};
 use std::path::Path;

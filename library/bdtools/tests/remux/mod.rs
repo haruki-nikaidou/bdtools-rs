@@ -19,8 +19,10 @@ use bdtools::matroska::track::{self, TrackKind};
 use bdtools::matroska::writer::{
     Compression, CueMode, Frame, LacingMode, OutTrack, SegmentWriter, WriterOptions,
 };
+use bdtools::mux::options::EncodeSpec;
 use bdtools::packetizer::{AvPacket, Packetizer, PacketizerOptions, bsf_chain, create};
-use ffmpeg_next::{Packet, media};
+use bdtools::source::transcode::Transcoder;
+use ffmpeg_next::{Packet, Rescale, media};
 
 const SCALE: u64 = 1_000_000;
 
@@ -34,7 +36,10 @@ struct Stream {
     index: usize,
     time_base: (i32, i32),
     filters: Vec<Bsf>,
-    packetizer: Box<dyn Packetizer>,
+    transcoder: Option<Transcoder>,
+    input_time_base: (i32, i32),
+    /// `None` while the transcoder waits for HDR metadata.
+    packetizer: Option<Box<dyn Packetizer>>,
     frames: VecDeque<(i64, Frame)>,
 }
 
@@ -42,16 +47,7 @@ impl Stream {
     /// Sends a packet, or the end of the stream, through the filters from `filter` on.
     fn push(&mut self, packet: Option<&Packet>, filter: usize, origin: i64) -> Result<(), Error> {
         let Some(bsf) = self.filters.get_mut(filter) else {
-            match packet {
-                Some(packet) => {
-                    let packet = convert(packet, self.time_base, origin);
-                    self.packetizer.push(packet)?;
-                }
-                None => self.packetizer.flush()?,
-            }
-            self.frames
-                .extend(std::iter::from_fn(|| self.packetizer.pop()));
-            return Ok(());
+            return self.transcode(packet, origin);
         };
         bsf.send(packet)?;
         while let Some(filtered) = self.filters[filter].receive()? {
@@ -61,6 +57,47 @@ impl Stream {
             Some(_) => Ok(()),
             None => self.push(None, filter + 1, origin),
         }
+    }
+}
+
+impl Stream {
+    fn transcode(&mut self, packet: Option<&Packet>, origin: i64) -> Result<(), Error> {
+        let Some(transcoder) = &mut self.transcoder else {
+            return self.packetize(packet, origin);
+        };
+        match packet {
+            Some(packet) => {
+                // The demuxer of the library moves the start before anything else, too: rounding
+                // to samples must not make a time negative.
+                let shift = origin.rescale((1, 1_000_000_000), self.input_time_base);
+                let mut packet = packet.clone();
+                packet.set_pts(packet.pts().map(|time| time - shift));
+                packet.set_dts(packet.dts().map(|time| time - shift));
+                transcoder.send(&packet)?;
+            }
+            None => transcoder.flush()?,
+        }
+        while let Some(encoded) = self.transcoder.as_mut().and_then(Transcoder::receive) {
+            self.packetize(Some(&encoded), 0)?;
+        }
+        match packet {
+            Some(_) => Ok(()),
+            None => self.packetize(None, origin),
+        }
+    }
+
+    fn packetize(&mut self, packet: Option<&Packet>, origin: i64) -> Result<(), Error> {
+        if let (None, Some(transcoder)) = (&self.packetizer, &self.transcoder) {
+            let opts = PacketizerOptions::default();
+            self.packetizer = Some(create(transcoder.info(), &opts)?);
+        }
+        let packetizer = self.packetizer.as_mut().expect("made above or before");
+        match packet {
+            Some(packet) => packetizer.push(convert(packet, self.time_base, origin))?,
+            None => packetizer.flush()?,
+        }
+        self.frames.extend(std::iter::from_fn(|| packetizer.pop()));
+        Ok(())
     }
 }
 
@@ -91,6 +128,16 @@ fn convert(packet: &Packet, time_base: (i32, i32), origin: i64) -> AvPacket {
 
 /// Writes all streams of `input` that the packetizers support to the Matroska file `output`.
 pub fn remux(input: &Path, output: &Path, opts: &PacketizerOptions) -> Result<Remuxed, Error> {
+    transcode(input, output, opts, &[])
+}
+
+/// Like [`remux`], but encodes the streams at the positions that have a spec.
+pub fn transcode(
+    input: &Path,
+    output: &Path,
+    opts: &PacketizerOptions,
+    specs: &[(usize, EncodeSpec)],
+) -> Result<Remuxed, Error> {
     bdtools::av::init(0);
     let mut av = open(AvInput::Path(input.into()), None, &[])?;
     let infos: Vec<_> = av
@@ -107,6 +154,24 @@ pub fn remux(input: &Path, output: &Path, opts: &PacketizerOptions) -> Result<Re
     }
     let mut streams = Vec::new();
     for mut info in infos {
+        if let Some((_, spec)) = specs.iter().find(|(index, _)| *index == info.index) {
+            let parameters = av.stream(info.index).unwrap().parameters().clone();
+            let transcoder = Transcoder::new(parameters, &info, spec, None)?;
+            let packetizer = match transcoder.awaits_hdr() {
+                true => None,
+                false => Some(create(transcoder.info(), opts)?),
+            };
+            streams.push(Stream {
+                index: info.index,
+                input_time_base: info.time_base,
+                time_base: transcoder.info().time_base,
+                filters: Vec::new(),
+                transcoder: Some(transcoder),
+                packetizer,
+                frames: VecDeque::new(),
+            });
+            continue;
+        }
         let mut filters = Vec::new();
         for (name, args) in bsf_chain(&info, opts) {
             let parameters = av.stream(info.index).unwrap().parameters();
@@ -119,9 +184,11 @@ pub fn remux(input: &Path, output: &Path, opts: &PacketizerOptions) -> Result<Re
         }
         streams.push(Stream {
             index: info.index,
+            input_time_base: info.time_base,
             time_base: info.time_base,
             filters,
-            packetizer: create(&info, opts)?,
+            transcoder: None,
+            packetizer: Some(create(&info, opts)?),
             frames: VecDeque::new(),
         });
     }
@@ -198,7 +265,9 @@ pub fn remux_layers(
         index: 0,
         time_base: info.time_base,
         filters: Vec::new(),
-        packetizer,
+        transcoder: None,
+        input_time_base: info.time_base,
+        packetizer: Some(packetizer),
         frames,
     };
     write(vec![stream], output)
@@ -207,11 +276,13 @@ pub fn remux_layers(
 fn write(mut streams: Vec<Stream>, output: &Path) -> Result<Remuxed, Error> {
     let mut tracks = Vec::new();
     for (i, stream) in streams.iter().enumerate() {
-        let entry = stream.packetizer.entry();
+        let packetizer = stream.packetizer.as_ref();
+        let packetizer = packetizer.ok_or_else(|| Error::Unsupported("no packets".into()))?;
+        let entry = packetizer.entry();
         let mut entry = entry.ok_or_else(|| Error::Unsupported("no entry".into()))?;
         entry.set(Element::uint(ids::TRACK_NUMBER, i as u64 + 1));
         entry.set(Element::uint(ids::TRACK_UID, i as u64 + 1));
-        let kind = stream.packetizer.kind();
+        let kind = packetizer.kind();
         tracks.push(OutTrack {
             entry,
             kind,
