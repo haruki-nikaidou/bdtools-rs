@@ -4,9 +4,15 @@
 use super::entry::{self, Hdr, Mastering};
 use super::nal::{self, BitReader, ParameterSets};
 use super::order::HevcOrder;
-use super::{AvPacket, Codec, Output, Packetizer, PacketizerOptions, boxed, invalid};
+use super::{
+    AvPacket, Codec, Output, Packetizer, PacketizerOptions, boxed, invalid, no_enhancement,
+    nominal_frame_rate,
+};
 use crate::av::stream_info::AvStreamInfo;
+use crate::bluray::dovi::{self, Merger};
 use crate::error::Error;
+use crate::matroska::schema::ids;
+use crate::matroska::writer::Frame;
 
 pub(super) mod sps;
 
@@ -18,6 +24,9 @@ const SUFFIX_SEI: u8 = 40;
 /// The types of units in the record, in this order.
 const RECORD_TYPES: [u8; 5] = [VPS, SPS, PPS, PREFIX_SEI, SUFFIX_SEI];
 
+/// The frame rate of a stream that does not state it; almost all discs with Dolby Vision have it.
+const FILM_RATE: (u64, u64) = (24_000, 1001);
+
 const MASTERING_DISPLAY: u32 = 137;
 const CONTENT_LIGHT_LEVEL: u32 = 144;
 
@@ -28,17 +37,19 @@ pub(super) fn create(
     let entry = entry::video(info, opts, "V_MPEGH/ISO/HEVC");
     let mut out = Output::incomplete(info, entry);
     let hdr = Hdr::from_side_data(info);
+    let pixels = u64::from(info.width) * u64::from(info.height);
+    let frame_rate = nominal_frame_rate(info, opts).unwrap_or(FILM_RATE);
     let mut hevc = Hevc {
         sets: None,
         length_size: 4,
         order: HevcOrder::default(),
         hdr: (!hdr.is_complete()).then_some(hdr),
         has_record: false,
+        dolby_vision_level: dovi::level(pixels, frame_rate),
+        enhancement: None,
     };
-    if info.extradata.first() == Some(&1) {
-        // The packets already have length fields, of the size that the record says.
-        let length_size = info.extradata.get(21).map_or(4, |byte| (byte & 3) + 1);
-        hevc.length_size = length_size.into();
+    if has_length_fields(info) {
+        hevc.length_size = length_size(&info.extradata);
         hevc.has_record = true;
         out.set_private(info.extradata.clone());
     } else {
@@ -63,6 +74,20 @@ struct Hevc {
     /// What is known of the HDR metadata while the first keyframe may have more.
     hdr: Option<Hdr>,
     has_record: bool,
+    /// The level when there is an enhancement layer.
+    dolby_vision_level: u8,
+    enhancement: Option<Enhancement>,
+}
+
+/// The enhancement layer of Dolby Vision.
+struct Enhancement {
+    /// The parameter sets found so far; `None` when the stream is not a byte stream.
+    sets: Option<ParameterSets>,
+    /// The bytes of a length field when the stream is not a byte stream.
+    length_size: usize,
+    /// Whether the entry has the configuration of the layer.
+    has_record: bool,
+    merger: Merger,
 }
 
 impl Codec for Hevc {
@@ -103,30 +128,143 @@ impl Codec for Hevc {
     fn flush(&mut self, out: &mut Output) -> Result<(), Error> {
         // There was no keyframe.
         self.hdr = None;
+        if let Some(enhancement) = &mut self.enhancement {
+            enhancement.merger.end();
+        }
+        // Without its parameter sets the enhancement layer stays out of the entry.
+        out.ready = self.has_record;
+        Ok(())
+    }
+
+    fn add_enhancement(&mut self, info: &AvStreamInfo, out: &mut Output) -> Result<(), Error> {
+        let mut enhancement = Enhancement {
+            sets: None,
+            length_size: 4,
+            has_record: false,
+            merger: Merger::default(),
+        };
+        let record = if has_length_fields(info) {
+            enhancement.length_size = length_size(&info.extradata);
+            Some(info.extradata.clone())
+        } else {
+            let sets = enhancement.sets.insert(ParameterSets::default());
+            collect_parameter_sets(sets, &info.extradata)?
+        };
+        self.enhancement = Some(enhancement);
+        self.add_mappings(record, out);
         self.update_ready(out);
         Ok(())
+    }
+
+    fn push_enhancement(&mut self, packet: AvPacket, out: &mut Output) -> Result<(), Error> {
+        let enhancement = self.enhancement.as_mut().ok_or_else(no_enhancement)?;
+        let (units, record) = match &mut enhancement.sets {
+            Some(sets) => {
+                let units = dovi::wrap(nal::units(&packet.data), self.length_size)?;
+                let record = if enhancement.has_record {
+                    None
+                } else {
+                    collect_parameter_sets(sets, &packet.data)?
+                };
+                (units, record)
+            }
+            None => {
+                let units = length_prefixed_units(&packet.data, enhancement.length_size);
+                (dovi::wrap(units, self.length_size)?, None)
+            }
+        };
+        let time = packet.pts.or(packet.dts);
+        // The caller may not have fetched the frames yet.
+        enhancement.merger.push_base(out.queue.drain(..));
+        enhancement.merger.push_enhancement(time, units);
+        self.add_mappings(record, out);
+        self.update_ready(out);
+        Ok(())
+    }
+
+    fn unmatched_enhancements(&self) -> u64 {
+        let enhancement = self.enhancement.as_ref();
+        enhancement.map_or(0, |enhancement| enhancement.merger.unmatched())
+    }
+
+    fn pop(&mut self, out: &mut Output) -> Option<(i64, Frame)> {
+        let Some(enhancement) = &mut self.enhancement else {
+            return out.queue.pop_front();
+        };
+        enhancement.merger.push_base(out.queue.drain(..));
+        enhancement.merger.pop()
     }
 }
 
 impl Hevc {
     /// Builds the record when all kinds of parameter sets are there.
     fn build_record(&mut self, out: &mut Output) -> Result<(), Error> {
-        let Some(sets) = &self.sets else {
-            return Ok(());
-        };
-        let has = |wanted| sets.units().any(|unit| unit_type(unit) == wanted);
-        if has(VPS) && has(SPS) && has(PPS) {
-            let record =
-                configuration_record(sets.units()).ok_or_else(|| invalid("HEVC parameter sets"))?;
+        if let Some(sets) = &self.sets
+            && let Some(record) = complete_record(sets)?
+        {
             out.set_private(record);
             self.has_record = true;
         }
         Ok(())
     }
 
-    fn update_ready(&self, out: &mut Output) {
-        out.ready = self.has_record && self.hdr.is_none();
+    /// Describes both layers in the entry when the record of the enhancement layer is there. This
+    /// replaces what the container says about Dolby Vision.
+    fn add_mappings(&mut self, record: Option<Vec<u8>>, out: &mut Output) {
+        if let (Some(mut record), Some(enhancement)) = (record, &mut self.enhancement) {
+            // The units of the layer get the length fields of the base layer.
+            if let Some(byte) = record.get_mut(LENGTH_SIZE_POS) {
+                *byte = *byte & !3 | (self.length_size as u8 - 1);
+            }
+            out.entry.remove_all(ids::BLOCK_ADDITION_MAPPING);
+            let mappings = dovi::mappings(self.dolby_vision_level, &record);
+            out.entry.children_mut().extend(mappings);
+            enhancement.has_record = true;
+        }
     }
+
+    fn update_ready(&self, out: &mut Output) {
+        let enhancement = self.enhancement.as_ref();
+        out.ready = self.has_record
+            && self.hdr.is_none()
+            && enhancement.is_none_or(|enhancement| enhancement.has_record);
+    }
+}
+
+/// Where a configuration record has the size of the length fields, minus one, in the lowest two
+/// bits.
+const LENGTH_SIZE_POS: usize = 21;
+
+/// Whether the extradata is a configuration record. The packets have length fields then.
+fn has_length_fields(info: &AvStreamInfo) -> bool {
+    info.extradata.first() == Some(&1)
+}
+
+/// The bytes of a length field according to a configuration record.
+fn length_size(record: &[u8]) -> usize {
+    let byte = record.get(LENGTH_SIZE_POS);
+    byte.map_or(4, |byte| usize::from(byte & 3) + 1)
+}
+
+/// Adds the parameter sets of a byte stream. Returns the configuration record when all kinds are
+/// there.
+fn collect_parameter_sets(sets: &mut ParameterSets, data: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    sets.collect(data, |unit| {
+        is_base_layer(unit) && matches!(unit_type(unit), VPS | SPS | PPS)
+    });
+    complete_record(sets)
+}
+
+/// The configuration record when all kinds of parameter sets are there.
+fn complete_record(sets: &ParameterSets) -> Result<Option<Vec<u8>>, Error> {
+    let has = |wanted| sets.units().any(|unit| unit_type(unit) == wanted);
+    if !(has(VPS) && has(SPS) && has(PPS)) {
+        return Ok(None);
+    }
+    let record = configuration_record(sets.units());
+    record
+        .map(Some)
+        .ok_or_else(|| invalid("HEVC parameter sets"))
 }
 
 pub(super) fn unit_type(unit: &[u8]) -> u8 {

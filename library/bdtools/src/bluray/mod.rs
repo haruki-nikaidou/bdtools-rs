@@ -1,6 +1,7 @@
 //! Blu-ray discs and playlists as inputs.
 
 pub mod container;
+pub(crate) mod dovi;
 mod listing;
 pub mod plan;
 

@@ -1,8 +1,10 @@
 use super::*;
+use crate::ebml::Element;
 use crate::matroska::schema::ids;
 use crate::matroska::track;
 use crate::packetizer::testing::{annexb, packet, video_info};
 use ffmpeg_next::codec::Id;
+use ffmpeg_next::codec::packet::side_data::Type as SideData;
 
 // From x265: 320x240, Main 10.
 const VPS_UNIT: [u8; 24] = [
@@ -150,6 +152,140 @@ fn the_enhancement_layer_is_refused() {
     let mut packetizer = create_with(record());
     let result = packetizer.push_enhancement(AvPacket::default());
     assert!(matches!(result, Err(Error::Unsupported(_))));
+    assert_eq!(packetizer.unmatched_enhancements(), 0);
+}
+
+/// A unit with Dolby Vision metadata.
+const RPU: [u8; 5] = [0x7C, 1, 0x19, 8, 9];
+
+/// The level of [`SPS_UNIT`] is changed, so that the layers differ.
+fn enhancement_sps() -> [u8; 43] {
+    let mut sps = SPS_UNIT;
+    sps[17] = 0x5D;
+    sps
+}
+
+fn enhancement_record() -> Vec<u8> {
+    let sps = enhancement_sps();
+    configuration_record([&VPS_UNIT[..], &sps, &PPS_UNIT].into_iter()).unwrap()
+}
+
+/// The units with length fields of `size` bytes, each behind the given header.
+fn with_lengths(size: usize, units: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let mut data = Vec::new();
+    for (header, unit) in units {
+        let unit = [*header, *unit].concat();
+        let len = (unit.len() as u32).to_be_bytes();
+        data.extend_from_slice(&len[4 - size..]);
+        data.extend_from_slice(&unit);
+    }
+    data
+}
+
+fn with_enhancement(base: Vec<u8>, enhancement: Vec<u8>) -> Box<dyn Packetizer> {
+    let mut info = video_info(Id::HEVC);
+    (info.width, info.height) = (3840, 2160);
+    // Only the parameter sets are missing.
+    info.side_data = vec![
+        (SideData::MasteringDisplayMetadata, vec![0; 88]),
+        (SideData::ContentLightLevel, vec![0; 8]),
+        // Profile 8.1: the container knows only the base layer.
+        (SideData::DOVI_CONF, vec![1, 0, 8, 6, 1, 0, 1, 1, 0]),
+    ];
+    info.extradata = base;
+    let mut packetizer = create(&info, &PacketizerOptions::default()).unwrap();
+    info.extradata = enhancement;
+    packetizer.add_enhancement(&info).unwrap();
+    packetizer
+}
+
+fn mappings(packetizer: &dyn Packetizer) -> Option<Vec<Element>> {
+    let entry = packetizer.entry()?;
+    let mappings = entry.find_all(ids::BLOCK_ADDITION_MAPPING);
+    Some(mappings.cloned().collect())
+}
+
+#[test]
+fn the_enhancement_layer_is_appended_to_its_frame() {
+    let mut packetizer = with_enhancement(Vec::new(), Vec::new());
+    let units = [&VPS_UNIT[..], &SPS_UNIT, &PPS_UNIT, &SLICE];
+    let mut base = packet(annexb(&units), 80);
+    base.dts = Some(40);
+    base.disposable = true;
+    packetizer.push(base).unwrap();
+    // The entry waits for the other layer, and so does the frame.
+    assert_eq!(packetizer.entry(), None);
+    assert_eq!(packetizer.pop(), None);
+
+    let sps = enhancement_sps();
+    let units = [&VPS_UNIT[..], &sps, &PPS_UNIT, &SLICE, &RPU];
+    let mut enhancement = packet(annexb(&units), 80);
+    enhancement.duration = None;
+    enhancement.key = false;
+    packetizer.push_enhancement(enhancement).unwrap();
+    let (sort_ts, frame) = packetizer.pop().unwrap();
+    let wrapper = &[0x7E, 1][..];
+    let expected = [
+        (&[][..], &VPS_UNIT[..]),
+        (&[], &SPS_UNIT),
+        (&[], &PPS_UNIT),
+        (&[], &SLICE),
+        (wrapper, &VPS_UNIT),
+        (wrapper, &sps),
+        (wrapper, &PPS_UNIT),
+        (wrapper, &SLICE),
+        (&[], &RPU),
+    ];
+    assert_eq!(frame.data, with_lengths(4, &expected));
+    assert_eq!(
+        (sort_ts, frame.timestamp, frame.duration),
+        (40, 80, Some(40))
+    );
+    assert!(frame.keyframe && frame.discardable);
+
+    let expected = dovi::mappings(6, &enhancement_record());
+    assert_eq!(mappings(&*packetizer), Some(expected.to_vec()));
+    let entry = packetizer.entry().unwrap();
+    assert_eq!(track::codec_private(&entry), Some(record().as_slice()));
+}
+
+#[test]
+fn the_enhancement_layer_gets_the_length_fields_of_the_base() {
+    let mut base = record();
+    base[21] = base[21] & !3 | 1;
+    // Both layers have length fields, of different sizes.
+    let mut packetizer = with_enhancement(base, enhancement_record());
+    let mut record = enhancement_record();
+    assert_eq!(record[21] & 3, 3);
+    record[21] -= 2;
+    let expected = dovi::mappings(6, &record).to_vec();
+    assert_eq!(mappings(&*packetizer), Some(expected));
+
+    let units = [(&[][..], &SLICE[..]), (&[], &RPU)];
+    let enhancement = packet(with_lengths(4, &units), 0);
+    packetizer.push_enhancement(enhancement).unwrap();
+    let base = packet(with_lengths(2, &[(&[], &SLICE)]), 0);
+    packetizer.push(base).unwrap();
+    let units = [(&[][..], &SLICE[..]), (&[0x7E, 1], &SLICE), (&[], &RPU)];
+    assert_eq!(packetizer.pop().unwrap().1.data, with_lengths(2, &units));
+}
+
+#[test]
+fn a_track_without_its_enhancement_is_a_plain_one() {
+    let mut packetizer = with_enhancement(record(), Vec::new());
+    let data = with_lengths(4, &[(&[], &SLICE)]);
+    packetizer.push(packet(data.clone(), 0)).unwrap();
+    // Another picture, without parameter sets.
+    let enhancement = packet(annexb(&[&SLICE]), 40);
+    packetizer.push_enhancement(enhancement).unwrap();
+    assert_eq!(packetizer.pop(), None);
+    assert_eq!(packetizer.entry(), None);
+    packetizer.flush().unwrap();
+    assert_eq!(packetizer.pop().unwrap().1.data, data);
+    assert_eq!(packetizer.unmatched_enhancements(), 1);
+    let config = [1, 0, 8, 6, 1, 0, 1, 1, 0];
+    let config = crate::packetizer::dovi::Config::from_side_data(&config).unwrap();
+    assert_eq!(mappings(&*packetizer), Some(vec![config.mapping()]));
 }
 
 #[test]

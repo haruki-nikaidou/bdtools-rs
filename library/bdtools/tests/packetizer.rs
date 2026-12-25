@@ -9,10 +9,10 @@ use std::path::{Path, PathBuf};
 
 use bdtools::matroska::schema::ids;
 use bdtools::matroska::track::{self, TrackKind};
-use bdtools::packetizer::PacketizerOptions;
+use bdtools::packetizer::{AvPacket, PacketizerOptions};
 
 use common::{OUT, media, run};
-use remux::{ReadTrack, read_tracks, remux};
+use remux::{ReadTrack, read_tracks, remux, remux_layers};
 
 const VIDEO: &str = "testsrc2=size=160x128:rate=24000/1001:duration=2";
 const AUDIO: &str = "sine=frequency=440:sample_rate=48000:duration=1,volume=0.5";
@@ -152,6 +152,65 @@ fn hevc_with_hdr_metadata() {
     assert_eq!(colour.uint_of(ids::MAX_FALL), Some(400));
     let mastering = colour.find(ids::MASTERING_METADATA).unwrap();
     assert_eq!(mastering.float_of(ids::LUMINANCE_MAX), Some(1000.0));
+}
+
+#[test]
+fn dolby_vision_in_two_layers() {
+    // The layers of a disc have the same types of pictures in the same order.
+    let options = "-c:v libx265 -x265-params log-level=none:keyint=24:scenecut=0:b-adapt=0";
+    let base = sample("dovi-base.ts", VIDEO, options);
+    let source = "testsrc=size=96x64:rate=24000/1001:duration=2";
+    let enhancement = sample("dovi-enhancement.ts", source, options);
+    let output = output_path("dovi");
+    const RPU: [u8; 8] = [0, 0, 0, 1, 0x7C, 1, 0x19, 8];
+    let add_metadata = |packet: &mut AvPacket| packet.data.extend_from_slice(&RPU);
+    remux_layers(&base, &enhancement, &output, add_metadata).unwrap();
+
+    // Players without Dolby Vision show the base layer.
+    let output_name = output.to_str().unwrap();
+    let args = ["-nostdin", "-v", "error", "-i", output_name];
+    let messages = common::stderr("ffmpeg", &[&args[..], &["-f", "null", "-"]].concat());
+    assert_eq!(messages, "");
+    let video = TrackKind::Video;
+    assert_eq!(decoded(&output, 0, video), decoded(&base, 0, video));
+
+    // FFmpeg finds the other layer.
+    let extracted = output.with_extension("hevc");
+    let extracted_name = extracted.to_str().unwrap();
+    let filter = ["-map", "0:0", "-c", "copy", "-bsf:v", "dovi_split=mode=el"];
+    let to = ["-f", "hevc", "-y", extracted_name];
+    run("ffmpeg", &[&args[..], &filter, &to].concat());
+    assert_eq!(
+        decoded(&extracted, 0, video),
+        decoded(&enhancement, 0, video)
+    );
+
+    // Without the added units the frames are those of the base layer.
+    let plain = output_path("dovi-plain");
+    remux(&base, &plain, &PacketizerOptions::default()).unwrap();
+    let (plain, tracks) = (read_tracks(&plain), read_tracks(&output));
+    let mut frames = tracks[0].frames.clone();
+    for (_, data) in &mut frames {
+        let mut rest = data.as_slice();
+        let mut kept = Vec::new();
+        let mut metadata = 0;
+        while let Some((len, _)) = rest.split_first_chunk() {
+            let (unit, next) = rest.split_at(4 + u32::from_be_bytes(*len) as usize);
+            match unit[4] >> 1 {
+                62 => metadata += 1,
+                63 => {}
+                _ => kept.extend_from_slice(unit),
+            }
+            rest = next;
+        }
+        assert_eq!(metadata, 1);
+        *data = kept;
+    }
+    let times = |frames: &[(i64, Vec<u8>)]| frames.iter().map(|frame| frame.0).collect::<Vec<_>>();
+    assert_eq!(times(&frames), times(&plain[0].frames));
+    assert!(frames == plain[0].frames);
+    let count = |track: &ReadTrack| track.entry.find_all(ids::BLOCK_ADDITION_MAPPING).count();
+    assert_eq!((count(&plain[0]), count(&tracks[0])), (0, 2));
 }
 
 #[test]

@@ -143,6 +143,67 @@ pub fn remux(input: &Path, output: &Path, opts: &PacketizerOptions) -> Result<Re
     write(streams, output)
 }
 
+/// Writes a file with one video stream, to which the stream of another file is added as the Dolby
+/// Vision enhancement layer. `change` can alter the packets of the latter.
+pub fn remux_layers(
+    base: &Path,
+    enhancement: &Path,
+    output: &Path,
+    change: impl Fn(&mut AvPacket),
+) -> Result<Remuxed, Error> {
+    bdtools::av::init(0);
+    let mut layers = Vec::new();
+    // The base layer starts at 0.
+    let mut origin = None;
+    for path in [base, enhancement] {
+        let mut av = open(AvInput::Path(path.into()), None, &[])?;
+        let info = ffi::stream_info(&av.streams().next().unwrap());
+        let start = to_ns(info.start_time.unwrap_or(0), info.time_base);
+        let origin = *origin.get_or_insert(start);
+        let mut packets = VecDeque::new();
+        loop {
+            let mut packet = Packet::empty();
+            match packet.read(&mut av) {
+                Ok(()) => packets.push_back(convert(&packet, info.time_base, origin)),
+                Err(ffmpeg_next::Error::Eof) => break,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        layers.push((info, packets));
+    }
+    let (enhancement_info, mut enhancements) = layers.pop().unwrap();
+    let (info, mut packets) = layers.pop().unwrap();
+    let mut packetizer = create(&info, &PacketizerOptions::default())?;
+    packetizer.add_enhancement(&enhancement_info)?;
+    let mut frames = VecDeque::new();
+    // The layers take turns in being ahead.
+    for count in [1, 5, 3, 7, 2].into_iter().cycle() {
+        if packets.is_empty() && enhancements.is_empty() {
+            break;
+        }
+        for packet in packets.drain(..count.min(packets.len())) {
+            packetizer.push(packet)?;
+        }
+        frames.extend(std::iter::from_fn(|| packetizer.pop()));
+        for mut packet in enhancements.drain(..(8 - count).min(enhancements.len())) {
+            change(&mut packet);
+            packetizer.push_enhancement(packet)?;
+        }
+        frames.extend(std::iter::from_fn(|| packetizer.pop()));
+    }
+    packetizer.flush()?;
+    frames.extend(std::iter::from_fn(|| packetizer.pop()));
+    assert_eq!(packetizer.unmatched_enhancements(), 0);
+    let stream = Stream {
+        index: 0,
+        time_base: info.time_base,
+        filters: Vec::new(),
+        packetizer,
+        frames,
+    };
+    write(vec![stream], output)
+}
+
 fn write(mut streams: Vec<Stream>, output: &Path) -> Result<Remuxed, Error> {
     let mut tracks = Vec::new();
     for (i, stream) in streams.iter().enumerate() {

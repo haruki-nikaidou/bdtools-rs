@@ -98,12 +98,21 @@ pub trait Packetizer {
     /// Adds the next packet in decoding order.
     fn push(&mut self, packet: AvPacket) -> Result<(), Error>;
 
-    /// Adds a packet of the enhancement layer that belongs to this track.
-    fn push_enhancement(&mut self, _packet: AvPacket) -> Result<(), Error> {
-        Err(Error::Unsupported("enhancement layer".into()))
-    }
+    /// Announces that the stream `info` is the Dolby Vision enhancement layer of this track. This
+    /// comes before the first packet. The entry is then complete when the parameter sets of both
+    /// layers are known, and a frame waits for the enhancement packet with the same presentation
+    /// time.
+    fn add_enhancement(&mut self, info: &AvStreamInfo) -> Result<(), Error>;
 
-    /// Finishes the frames that wait for another packet.
+    /// Adds the next packet of the enhancement layer in decoding order. It may come before or
+    /// after the packet of the base layer with the same presentation time.
+    fn push_enhancement(&mut self, packet: AvPacket) -> Result<(), Error>;
+
+    /// How many packets of the enhancement layer belonged to no frame. The number is final after
+    /// [`Packetizer::flush`] when no frame is left.
+    fn unmatched_enhancements(&self) -> u64;
+
+    /// Finishes the frames that wait for another packet, of this or the enhancement layer.
     fn flush(&mut self) -> Result<(), Error>;
 
     /// The next frame in decoding order and the time by which it is interleaved with other
@@ -122,6 +131,22 @@ trait Codec {
 
     fn flush(&mut self, _out: &mut Output) -> Result<(), Error> {
         Ok(())
+    }
+
+    fn add_enhancement(&mut self, _info: &AvStreamInfo, _out: &mut Output) -> Result<(), Error> {
+        Err(no_enhancement())
+    }
+
+    fn push_enhancement(&mut self, _packet: AvPacket, _out: &mut Output) -> Result<(), Error> {
+        Err(no_enhancement())
+    }
+
+    fn unmatched_enhancements(&self) -> u64 {
+        0
+    }
+
+    fn pop(&mut self, out: &mut Output) -> Option<(i64, Frame)> {
+        out.queue.pop_front()
     }
 }
 
@@ -154,6 +179,18 @@ impl<C: Codec> Packetizer for Track<C> {
         self.codec.push(packet, &mut self.out)
     }
 
+    fn add_enhancement(&mut self, info: &AvStreamInfo) -> Result<(), Error> {
+        self.codec.add_enhancement(info, &mut self.out)
+    }
+
+    fn push_enhancement(&mut self, packet: AvPacket) -> Result<(), Error> {
+        self.codec.push_enhancement(packet, &mut self.out)
+    }
+
+    fn unmatched_enhancements(&self) -> u64 {
+        self.codec.unmatched_enhancements()
+    }
+
     fn flush(&mut self) -> Result<(), Error> {
         self.out.lacks_duration = false;
         self.codec.flush(&mut self.out)?;
@@ -165,7 +202,7 @@ impl<C: Codec> Packetizer for Track<C> {
     }
 
     fn pop(&mut self) -> Option<(i64, Frame)> {
-        self.out.queue.pop_front()
+        self.codec.pop(&mut self.out)
     }
 }
 
@@ -473,6 +510,11 @@ fn dialnorm(opts: &PacketizerOptions, remove: fn(&mut [u8])) -> Option<fn(&mut [
 /// The error for a codec that has no mapping.
 fn unsupported(info: &AvStreamInfo) -> Error {
     Error::Unsupported(format!("codec {} in Matroska", info.codec.name()))
+}
+
+/// The error for an enhancement layer that the track does not have.
+fn no_enhancement() -> Error {
+    Error::Unsupported("an enhancement layer for this track".into())
 }
 
 /// The error for extradata or a packet that is not what the codec prescribes.
