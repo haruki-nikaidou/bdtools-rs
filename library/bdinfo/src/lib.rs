@@ -12,3 +12,4 @@ pub mod playlist;
 pub mod scan;
 pub mod stream;
 pub mod ts;
+pub mod vfs;
