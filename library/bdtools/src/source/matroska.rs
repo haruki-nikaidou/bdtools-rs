@@ -6,7 +6,10 @@ use bdinfo::vfs::ReadSeek;
 use serde_json::Value as Json;
 
 use super::codec;
-use super::{Attachment, ContainerInfo, OpenPurpose, Source, SourceFrame, SourceTrack};
+use super::{
+    Attachment, ContainerInfo, OpenPurpose, Source, SourceFrame, SourceTrack, check_selection,
+    dimensions, push_property,
+};
 use crate::context::Context;
 use crate::ebml::{Element, Value};
 use crate::error::Error;
@@ -120,7 +123,7 @@ impl MatroskaSource {
         if purpose == OpenPurpose::Identify {
             let minimums = minimum_timestamps(&mut r, &index, timestamp_scale, &tids, reporter)?;
             for (tid, timestamp) in minimums {
-                push(
+                push_property(
                     &mut tracks[tid].properties,
                     "minimum_timestamp",
                     Some(timestamp),
@@ -179,17 +182,7 @@ impl Source for MatroskaSource {
     }
 
     fn select(&mut self, tids: &[u64]) -> Result<(), Error> {
-        for &tid in tids {
-            let track = self.tracks.iter().find(|track| track.tid == tid);
-            let track = track
-                .ok_or_else(|| Error::Invalid(format!("there is no track with the ID {tid}")))?;
-            if !track.supported {
-                return Err(Error::Unsupported(format!(
-                    "track {tid} ({}) cannot be read",
-                    track.codec_label
-                )));
-            }
-        }
+        check_selection(&self.tracks, tids)?;
         for (tid, track) in self.decoding.iter_mut().enumerate() {
             track.selected = tids.contains(&(tid as u64));
         }
@@ -314,41 +307,32 @@ fn track_language(
     None
 }
 
-/// Adds a property when there is a value.
-fn push(properties: &mut Vec<(String, Json)>, name: &str, value: Option<impl Into<Json>>) {
-    properties.extend(value.map(|value| (name.to_owned(), value.into())));
-}
-
-fn dimensions((width, height): (u64, u64)) -> String {
-    format!("{width}x{height}")
-}
-
 fn track_properties(entry: &Element, codec_private: Option<&[u8]>) -> Vec<(String, Json)> {
     let mut out = Vec::new();
     let private_len = codec_private.map_or(0, <[u8]>::len) as u64;
-    push(&mut out, "codec_id", Some(track::codec_id(entry)));
-    push(&mut out, "codec_private_length", Some(private_len));
-    push(&mut out, "default_duration", track::default_duration(entry));
+    push_property(&mut out, "codec_id", Some(track::codec_id(entry)));
+    push_property(&mut out, "codec_private_length", Some(private_len));
+    push_property(&mut out, "default_duration", track::default_duration(entry));
     let flag = |id| Some(track::flag(entry, id));
-    push(&mut out, "default_track", flag(ids::FLAG_DEFAULT));
-    push(&mut out, "enabled_track", flag(ids::FLAG_ENABLED));
-    push(&mut out, "forced_track", flag(ids::FLAG_FORCED));
+    push_property(&mut out, "default_track", flag(ids::FLAG_DEFAULT));
+    push_property(&mut out, "enabled_track", flag(ids::FLAG_ENABLED));
+    push_property(&mut out, "forced_track", flag(ids::FLAG_FORCED));
     for (name, id) in OPTIONAL_FLAG_PROPERTIES {
-        push(&mut out, name, entry.uint_of(id).map(|value| value != 0));
+        push_property(&mut out, name, entry.uint_of(id).map(|value| value != 0));
     }
-    push(&mut out, "language", Some(track::language(entry)));
-    push(&mut out, "language_ietf", track::language_ietf(entry));
-    push(&mut out, "number", track::number(entry));
-    push(&mut out, "uid", track::uid(entry));
-    push(&mut out, "track_name", track::name(entry));
+    push_property(&mut out, "language", Some(track::language(entry)));
+    push_property(&mut out, "language_ietf", track::language_ietf(entry));
+    push_property(&mut out, "number", track::number(entry));
+    push_property(&mut out, "uid", track::uid(entry));
+    push_property(&mut out, "track_name", track::name(entry));
     let pixels = track::pixel_dimensions(entry).map(dimensions);
-    push(&mut out, "pixel_dimensions", pixels);
+    push_property(&mut out, "pixel_dimensions", pixels);
     let display = track::display_dimensions(entry).map(dimensions);
-    push(&mut out, "display_dimensions", display);
-    push(&mut out, "audio_channels", track::channels(entry));
+    push_property(&mut out, "display_dimensions", display);
+    push_property(&mut out, "audio_channels", track::channels(entry));
     let frequency = track::sampling_frequency(entry).map(|hz| hz.round() as u64);
-    push(&mut out, "audio_sampling_frequency", frequency);
-    push(&mut out, "audio_bits_per_sample", track::bit_depth(entry));
+    push_property(&mut out, "audio_sampling_frequency", frequency);
+    push_property(&mut out, "audio_bits_per_sample", track::bit_depth(entry));
     out
 }
 
@@ -458,30 +442,30 @@ fn attachment(mut file: Element) -> Attachment {
 fn container_properties(segment_info: &Element) -> Vec<(String, Json)> {
     let mut out = Vec::new();
     let date = info::date_utc(segment_info).and_then(info::timestamp_from_date);
-    push(
+    push_property(
         &mut out,
         "date_utc",
         date.map(|date| date.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()),
     );
-    push(&mut out, "duration", info::duration(segment_info));
-    push(
+    push_property(&mut out, "duration", info::duration(segment_info));
+    push_property(
         &mut out,
         "muxing_application",
         info::muxing_app(segment_info),
     );
     let uid = info::segment_uuid(segment_info);
-    push(
+    push_property(
         &mut out,
         "segment_uid",
         uid.map(|uid| format!("{:032x}", u128::from_be_bytes(uid))),
     );
-    push(
+    push_property(
         &mut out,
         "timestamp_scale",
         Some(info::timestamp_scale(segment_info)),
     );
-    push(&mut out, "title", info::title(segment_info));
-    push(
+    push_property(&mut out, "title", info::title(segment_info));
+    push_property(
         &mut out,
         "writing_application",
         info::writing_app(segment_info),

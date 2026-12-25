@@ -34,7 +34,7 @@ impl Encoded {
     fn new(input: &Path, name: &str, specs: &[(usize, EncodeSpec)]) -> Self {
         let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("transcode-{name}.mkv"));
         let opts = PacketizerOptions::default();
-        remux::transcode(input, &path, &opts, specs).unwrap();
+        remux::transcode::transcode(input, &path, &opts, specs).unwrap();
         let errors = common::stderr(
             "ffmpeg",
             &[
@@ -451,7 +451,7 @@ fn a_change_of_the_format_is_converted() {
     // A fixed frame size, which must also hold at the change.
     let specs = [(0, video), (1, spec("aac", &[]))];
     let path = source.with_extension("mkv");
-    remux::transcode(&source, &path, &PacketizerOptions::default(), &specs).unwrap();
+    remux::transcode::transcode(&source, &path, &PacketizerOptions::default(), &specs).unwrap();
     // One format all over: the one that probing finds.
     let (before, after) = (probe(&source, "v:0"), probe(&path, "v:0"));
     assert_eq!(after["width"], before["width"]);

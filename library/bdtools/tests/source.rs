@@ -12,7 +12,7 @@ use bdtools::matroska::chapters::atom_count;
 use bdtools::matroska::schema::ids;
 use bdtools::matroska::tags;
 use bdtools::matroska::track::{self, TrackKind};
-use bdtools::mux::options::{InputSpec, TrackOptions, TrackSel};
+use bdtools::mux::options::InputSpec;
 use bdtools::report::Reporter;
 use bdtools::rng::UidSource;
 use bdtools::source::{self, OpenPurpose, Source, SourceFrame};
@@ -315,20 +315,9 @@ fn inputs_that_cannot_be_opened_say_why() {
         let result = try_open(&input(path)).err();
         assert!(matches!(result, Some(Error::Disc(_))), "{result:?}");
     }
-    let result = try_open(&input(&common::avc_aac_mp4())).err();
+    let text = common::text_file("identify_unknown.txt", "Just text.\n");
+    let result = try_open(&input(&text)).err();
     assert!(matches!(result, Some(Error::Unsupported(_))), "{result:?}");
     let missing = try_open(&input(Path::new("no-such-file.mkv"))).err();
     assert!(matches!(missing, Some(Error::Io(_))), "{missing:?}");
-
-    let mut with_option = input(&common::ref_mkv());
-    let options = TrackOptions {
-        reduce_to_core: true,
-        ..TrackOptions::default()
-    };
-    with_option.tracks.push((TrackSel::Id(1), options));
-    let error = try_open(&with_option).err().unwrap().to_string();
-    assert!(
-        error.contains("--reduce-to-core needs the FFmpeg reader"),
-        "{error}"
-    );
 }

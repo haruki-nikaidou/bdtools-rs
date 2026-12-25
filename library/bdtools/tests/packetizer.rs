@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use bdtools::matroska::schema::ids;
 use bdtools::matroska::track::{self, TrackKind};
-use bdtools::packetizer::{AvPacket, PacketizerOptions};
+use bdtools::mux::options::TrackOptions;
 
 use common::{OUT, media, run};
 use remux::{ReadTrack, read_tracks, remux, remux_layers};
@@ -51,11 +51,11 @@ fn decoded(file: &Path, stream: usize, kind: TrackKind) -> Vec<String> {
 }
 
 /// Remuxes the file, compares what ffmpeg decodes and checks that it finds no errors.
-fn check_decoding(input: &Path, opts: &PacketizerOptions, codec_ids: &[&str]) -> Vec<ReadTrack> {
+fn check_decoding(input: &Path, opts: TrackOptions, codec_ids: &[&str]) -> Vec<ReadTrack> {
     let name = input.file_name().unwrap().to_str().unwrap();
     let output = output_path(name);
     let remuxed = remux(input, &output, opts).unwrap_or_else(|err| panic!("{name}: {err}"));
-    assert_eq!(remuxed.negative, 0, "{name}");
+    assert_eq!(remuxed, [""; 0], "{name}");
     let messages = common::stderr(
         "ffmpeg",
         &[
@@ -91,7 +91,7 @@ fn check_decoding(input: &Path, opts: &PacketizerOptions, codec_ids: &[&str]) ->
 /// Compares the number of frames, their times and, for audio, the duration of the frames with
 /// what mkvmerge writes, too.
 fn check(input: &Path, codec_ids: &[&str]) {
-    let tracks = check_decoding(input, &PacketizerOptions::default(), codec_ids);
+    let tracks = check_decoding(input, TrackOptions::default(), codec_ids);
     let name = input.file_name().unwrap().to_str().unwrap();
     let reference = media(
         &format!("{name}.mkvmerge.mkv"),
@@ -144,8 +144,8 @@ fn hevc_with_hdr_metadata() {
         master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):\
         max-cll=1000,400";
     let input = sample("hdr.ts", VIDEO, options);
-    let opts = PacketizerOptions::default();
-    let tracks = check_decoding(&input, &opts, &["V_MPEGH/ISO/HEVC"]);
+    let opts = TrackOptions::default();
+    let tracks = check_decoding(&input, opts.clone(), &["V_MPEGH/ISO/HEVC"]);
     let video = tracks[0].entry.find(ids::VIDEO).unwrap();
     let colour = video.find(ids::COLOUR).unwrap();
     assert_eq!(colour.uint_of(ids::MAX_CLL), Some(1000));
@@ -163,8 +163,9 @@ fn dolby_vision_in_two_layers() {
     let enhancement = sample("dovi-enhancement.ts", source, options);
     let output = output_path("dovi");
     const RPU: [u8; 8] = [0, 0, 0, 1, 0x7C, 1, 0x19, 8];
-    let add_metadata = |packet: &mut AvPacket| packet.data.extend_from_slice(&RPU);
-    remux_layers(&base, &enhancement, &output, add_metadata).unwrap();
+    let add_metadata = |data: &mut Vec<u8>| data.extend_from_slice(&RPU);
+    let warnings = remux_layers(&base, &enhancement, &output, add_metadata).unwrap();
+    assert_eq!(warnings, [""; 0]);
 
     // Players without Dolby Vision show the base layer.
     let output_name = output.to_str().unwrap();
@@ -187,7 +188,7 @@ fn dolby_vision_in_two_layers() {
 
     // Without the added units the frames are those of the base layer.
     let plain = output_path("dovi-plain");
-    remux(&base, &plain, &PacketizerOptions::default()).unwrap();
+    remux(&base, &plain, TrackOptions::default()).unwrap();
     let (plain, tracks) = (read_tracks(&plain), read_tracks(&output));
     let mut frames = tracks[0].frames.clone();
     for (_, data) in &mut frames {
@@ -217,8 +218,8 @@ fn dolby_vision_in_two_layers() {
 fn vvc_without_a_container() {
     let options = "-c:v libvvenc -preset faster -period 1";
     let input = sample("vvc.vvc", VIDEO, options);
-    let opts = PacketizerOptions::default();
-    let tracks = check_decoding(&input, &opts, &["V_MPEGI/ISO/VVC"]);
+    let opts = TrackOptions::default();
+    let tracks = check_decoding(&input, opts.clone(), &["V_MPEGI/ISO/VVC"]);
     // The MP4 file has the times from the encoder.
     let expected = sample("vvc.mp4", VIDEO, options);
     #[rustfmt::skip]
@@ -249,8 +250,8 @@ fn mpeg_video() {
         ("xvid.avi", "-c:v libxvid -bf 2"),
     ] {
         let input = sample(name, VIDEO, options);
-        let opts = PacketizerOptions::default();
-        let tracks = check_decoding(&input, &opts, &["V_MPEG4/ISO/ASP"]);
+        let opts = TrackOptions::default();
+        let tracks = check_decoding(&input, opts.clone(), &["V_MPEG4/ISO/ASP"]);
         let mut times: Vec<_> = tracks[0].frames.iter().map(|frame| frame.0).collect();
         times.sort_unstable();
         for (i, time) in times.into_iter().enumerate() {
@@ -265,7 +266,7 @@ fn other_video() {
     for (name, options, codec_id) in [
         ("av1.mp4", "-c:v libsvtav1 -preset 12", "V_AV1"),
         ("av1.obu", "-c:v libsvtav1 -preset 12", "V_AV1"),
-        ("vp8.webm", "-c:v libvpx -deadline realtime", "V_VP8"),
+        ("vp8.ivf", "-c:v libvpx -deadline realtime", "V_VP8"),
         ("vp9.ivf", "-c:v libvpx-vp9 -deadline realtime", "V_VP9"),
         ("theora.ogv", "-c:v libtheora", "V_THEORA"),
         ("prores.mov", "-c:v prores_ks", "V_PRORES"),
@@ -279,7 +280,7 @@ fn other_video() {
         check(&sample(name, VIDEO, options), &[codec_id]);
     }
     let input = sample("ffv1.avi", VIDEO, "-c:v ffv1");
-    check_decoding(&input, &PacketizerOptions::default(), &["V_FFV1"]);
+    check_decoding(&input, TrackOptions::default(), &["V_FFV1"]);
 }
 
 #[test]
@@ -293,7 +294,7 @@ fn lossy_audio() {
         ("dts.dts", "-c:a dca -ac 2", "A_DTS"),
         ("mp2.mp2", "-c:a mp2", "A_MPEG/L2"),
         ("mp3.ts", "-c:a libmp3lame", "A_MPEG/L3"),
-        ("opus.webm", "-c:a libopus", "A_OPUS"),
+        ("opus.mp4", "-c:a libopus", "A_OPUS"),
         ("opus.opus", "-c:a libopus", "A_OPUS"),
     ] {
         check(&sample(name, AUDIO, options), &[codec_id]);
@@ -321,15 +322,15 @@ fn lossless_audio() {
         ("vorbis.ogg", "-c:a libvorbis", "A_VORBIS"),
     ] {
         let input = sample(name, AUDIO, options);
-        check_decoding(&input, &PacketizerOptions::default(), &[codec_id]);
+        check_decoding(&input, TrackOptions::default(), &[codec_id]);
     }
 }
 
 #[test]
 fn audio_without_dialogue_normalization_stays_valid() {
-    let opts = PacketizerOptions {
-        remove_dialnorm: true,
-        ..PacketizerOptions::default()
+    let opts = TrackOptions {
+        remove_dialog_normalization_gain: true,
+        ..TrackOptions::default()
     };
     for (name, options, codec_id) in [
         ("quiet.ac3", "-c:a ac3 -dialnorm -20", "A_AC3"),
@@ -338,7 +339,7 @@ fn audio_without_dialogue_normalization_stays_valid() {
     ] {
         let input = sample(name, AUDIO, options);
         // ffmpeg does not apply the value when it decodes.
-        let tracks = check_decoding(&input, &opts, &[codec_id]);
+        let tracks = check_decoding(&input, opts.clone(), &[codec_id]);
         let output = output_path(name);
         let output = output.to_str().unwrap();
         let strict = ["-v", "error", "-err_detect", "crccheck+explode"];
@@ -359,20 +360,20 @@ fn audio_without_dialogue_normalization_stays_valid() {
 
 #[test]
 fn a_written_frame_rate_does_not_change_the_pictures() {
-    let opts = PacketizerOptions {
-        fix_timing: true,
-        ..PacketizerOptions::default()
+    let opts = TrackOptions {
+        fix_bitstream_timing_information: Some(true),
+        ..TrackOptions::default()
     };
     let input = sample("rate.mp4", VIDEO, "-c:v libx264 -bf 2");
-    check_decoding(&input, &opts, &["V_MPEG4/ISO/AVC"]);
+    check_decoding(&input, opts.clone(), &["V_MPEG4/ISO/AVC"]);
     let input = sample("rate.ts", VIDEO, "-c:v libx265 -x265-params log-level=none");
-    check_decoding(&input, &opts, &["V_MPEGH/ISO/HEVC"]);
+    check_decoding(&input, opts.clone(), &["V_MPEGH/ISO/HEVC"]);
 }
 
 /// The time in milliseconds and the text of all frames of the only track.
 fn text_frames(input: &Path, codec_id: &str) -> Vec<(i64, String)> {
     let output = output_path(input.file_name().unwrap().to_str().unwrap());
-    remux(input, &output, &PacketizerOptions::default()).unwrap();
+    remux(input, &output, TrackOptions::default()).unwrap();
     let mut tracks = read_tracks(&output);
     assert_eq!(tracks.len(), 1);
     let track = tracks.remove(0);
@@ -452,7 +453,7 @@ fn pgs_frames_are_whole_display_sets() {
     let input = Path::new(env!("CARGO_TARGET_TMPDIR")).join("subs.sup");
     fs::write(&input, pgs_file()).unwrap();
     let output = output_path("subs.sup");
-    remux(&input, &output, &PacketizerOptions::default()).unwrap();
+    remux(&input, &output, TrackOptions::default()).unwrap();
     let tracks = read_tracks(&output);
     assert_eq!(track::codec_id(&tracks[0].entry), "S_HDMV/PGS");
     let frames: Vec<_> = tracks[0]

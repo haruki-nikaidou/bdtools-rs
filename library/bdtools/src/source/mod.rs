@@ -1,7 +1,10 @@
 //! Inputs of the muxer: one interface for every kind of file.
 
+pub mod av;
 mod codec;
+mod file;
 mod matroska;
+mod matroska_av;
 #[cfg(test)]
 mod tests;
 pub mod transcode;
@@ -108,6 +111,11 @@ pub trait Source {
     /// The bytes that were read and the size of the input.
     fn position(&self) -> (u64, u64);
 
+    /// What went wrong without stopping [`Source::read`], since the last call.
+    fn take_warnings(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// A table of what can be chosen, for an input that offers a choice instead of tracks.
     fn listing(&self) -> Option<&str> {
         None
@@ -141,23 +149,44 @@ pub fn open(
 ) -> Result<Box<dyn Source>, Error> {
     match detect(input)? {
         InputKind::Bluray(path) => bluray::open(path, &input.file, purpose, ctx.langs, reporter),
-        InputKind::Matroska => match input.ffmpeg_only_flag() {
-            Some(flag) => Err(Error::Unsupported(format!(
-                "{flag} needs the FFmpeg reader"
-            ))),
-            None => {
-                let source = MatroskaSource::open(open_reader(input)?, purpose, ctx, reporter)?;
-                Ok(Box::new(source))
+        InputKind::Matroska => {
+            let source = MatroskaSource::open(open_reader(input)?, purpose, ctx, reporter)?;
+            match input.ffmpeg_only_flag() {
+                Some(_) => matroska_av::open(source, input, ctx, reporter),
+                None => Ok(Box::new(source)),
             }
-        },
-        InputKind::Av => Err(unsupported(input, "files other than Matroska")),
+        }
+        InputKind::Av => file::open(input, ctx, reporter),
     }
 }
 
-fn unsupported(input: &InputSpec, what: &str) -> Error {
-    let names: Vec<_> = input.paths.iter().map(|path| path.display()).collect();
-    let names: Vec<String> = names.iter().map(ToString::to_string).collect();
-    Error::Unsupported(format!("cannot read {}: {what}", names.join(" + ")))
+/// Refuses track IDs that a source does not have or cannot read.
+fn check_selection(tracks: &[SourceTrack], tids: &[u64]) -> Result<(), Error> {
+    for &tid in tids {
+        let track = tracks.iter().find(|track| track.tid == tid);
+        let track =
+            track.ok_or_else(|| Error::Invalid(format!("there is no track with the ID {tid}")))?;
+        if !track.supported {
+            return Err(Error::Unsupported(format!(
+                "track {tid} ({}) cannot be read",
+                track.codec_label
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Adds a property when there is a value.
+fn push_property(
+    properties: &mut Vec<(String, serde_json::Value)>,
+    name: &str,
+    value: Option<impl Into<serde_json::Value>>,
+) {
+    properties.extend(value.map(|value| (name.to_owned(), value.into())));
+}
+
+fn dimensions((width, height): (u64, u64)) -> String {
+    format!("{width}x{height}")
 }
 
 fn detect(input: &InputSpec) -> Result<InputKind<'_>, Error> {

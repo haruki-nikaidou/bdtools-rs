@@ -193,7 +193,13 @@ impl Link {
     /// The next frame that is not in front of the start of the output.
     fn next(&mut self, reporter: &mut dyn Reporter) -> Result<Option<Timed>, Error> {
         loop {
-            let next = match self.source.read() {
+            let next = self.source.read();
+            if !matches!(next, Ok(Some(_))) {
+                for warning in self.source.take_warnings() {
+                    reporter.warn(&format!("{}: {warning}", self.name));
+                }
+            }
+            let next = match next {
                 Ok(next) => next,
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
                 Err(err) => {
